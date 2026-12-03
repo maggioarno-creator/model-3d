@@ -778,7 +778,75 @@ video.addEventListener('ended', () => {
 
 /* ---------- enregistrement ---------- */
 let recorder = null, chunks = [], audioCtx = null, audioDest = null, audioSrc = null;
-let exportExt = 'webm';
+let exportExt = 'webm', recT0 = 0;
+
+/* ---------- réparation des durées d'export ----------
+   Chrome (et Safari) écrivent un MP4 « fragmenté » dont les en-têtes mvhd/tkhd/mdhd
+   ne couvrent que le premier fragment (~4 s) : les lecteurs qui leur font confiance
+   affichent une timeline grise et refusent de naviguer au-delà. On réécrit les durées
+   réelles en place avant le téléchargement. Idem pour le WebM (élément Duration). */
+function fixMp4Duration(buf, durS){
+  const v = new DataView(buf), u8 = new Uint8Array(buf);
+  let patched = 0, mvTs = 0;
+  const type = off => String.fromCharCode(u8[off], u8[off+1], u8[off+2], u8[off+3]);
+  function patchHd(a, t){
+    const ver = u8[a];
+    try {
+      if (t === 'mvhd') {
+        const ts = ver === 1 ? v.getUint32(a + 20) : v.getUint32(a + 12);
+        if (!ts) return;
+        mvTs = ts;
+        if (ver === 1) v.setBigUint64(a + 24, BigInt(Math.round(durS * ts)));
+        else v.setUint32(a + 16, Math.round(durS * ts));
+        patched++;
+      } else if (t === 'tkhd' && mvTs) {
+        if (ver === 1) v.setBigUint64(a + 28, BigInt(Math.round(durS * mvTs)));
+        else v.setUint32(a + 20, Math.round(durS * mvTs));
+        patched++;
+      } else if (t === 'mdhd') {
+        const ts = ver === 1 ? v.getUint32(a + 20) : v.getUint32(a + 12);
+        if (!ts) return;
+        if (ver === 1) v.setBigUint64(a + 24, BigInt(Math.round(durS * ts)));
+        else v.setUint32(a + 16, Math.round(durS * ts));
+        patched++;
+      } else if (t === 'mehd' && mvTs) {
+        if (ver === 1) v.setBigUint64(a + 4, BigInt(Math.round(durS * mvTs)));
+        else v.setUint32(a + 4, Math.round(durS * mvTs));
+        patched++;
+      }
+    } catch (e) { /* en-tête atypique : on ne casse rien */ }
+  }
+  function walk(start, end){
+    let off = start;
+    while (off + 8 <= end) {
+      let size = v.getUint32(off);
+      const t = type(off + 4);
+      let hdr = 8;
+      if (size === 1) { size = Number(v.getBigUint64(off + 8)); hdr = 16; }
+      else if (size === 0) size = end - off;
+      if (size < hdr || off + size > end) break;
+      if (t === 'moov' || t === 'trak' || t === 'mdia' || t === 'mvex') walk(off + hdr, off + size);
+      else if (t === 'mvhd' || t === 'tkhd' || t === 'mdhd' || t === 'mehd') patchHd(off + hdr, t);
+      off += size;
+    }
+  }
+  walk(0, u8.length);
+  return patched;
+}
+function fixWebmDuration(buf, durMs){
+  const v = new DataView(buf), u8 = new Uint8Array(buf);
+  /* élément Duration (ID EBML 0x4489) dans l'en-tête du Segment, près du début du fichier */
+  for (let i = 0; i < Math.min(2048, u8.length - 12); i++) {
+    if (u8[i] === 0x44 && u8[i+1] === 0x89) {
+      const sz = u8[i+2];
+      try {
+        if (sz === 0x84) { v.setFloat32(i + 3, durMs, false); return true; }
+        if (sz === 0x88) { v.setFloat64(i + 3, durMs, false); return true; }
+      } catch (e) { return false; }
+    }
+  }
+  return false;
+}
 function supportedFormat(pick){
   if (!window.MediaRecorder) return null;
   const CANDIDATES = {
@@ -842,15 +910,26 @@ function startRecording(mime){
     dl.style.display = 'inline-block';
   };
   recorder.onstop = () => {
-    if (dl.href.startsWith('blob:')) URL.revokeObjectURL(dl.href);
-    dl.href = URL.createObjectURL(new Blob(chunks, { type: mime }));
-    dl.download = 'video-bitmap.' + exportExt;
-    dl.textContent = 'Télécharger la vidéo (.' + exportExt + ')';
-    dl.style.display = 'inline-block';
-    dl.click();
-    recIndicator.classList.remove('on');
-    recBtn.textContent = 'Enregistrer la vidéo';
-    clearInterval(flush);
+    const durS = Math.max(0.2, (performance.now() - recT0) / 1000);
+    const merged = new Blob(chunks, { type: mime });
+    const finish = ab => {
+      if (dl.href.startsWith('blob:')) URL.revokeObjectURL(dl.href);
+      dl.href = URL.createObjectURL(new Blob([ab], { type: mime }));
+      dl.download = 'video-bitmap.' + exportExt;
+      dl.textContent = 'Télécharger la vidéo (.' + exportExt + ')';
+      dl.style.display = 'inline-block';
+      dl.click();
+      recIndicator.classList.remove('on');
+      recBtn.textContent = 'Enregistrer la vidéo';
+      clearInterval(flush);
+    };
+    merged.arrayBuffer().then(ab => {
+      try {
+        if (exportExt === 'mp4') fixMp4Duration(ab, durS);
+        else fixWebmDuration(ab, durS * 1000);
+      } catch (e) { /* fichier intact si la réparation échoue */ }
+      finish(ab);
+    }).catch(() => finish(merged));
   };
   video.pause();
   video.loop = false;
@@ -858,6 +937,7 @@ function startRecording(mime){
   recBtn.textContent = 'Arrêter / générer le fichier';
   recIndicator.classList.add('on');
   recorder.start(250);
+  recT0 = performance.now();
   video.play();
 }
 function stopRecording(){
