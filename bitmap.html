@@ -161,6 +161,8 @@
       <input type="range" id="adTons" min="2" max="8" step="1" value="6" />
       <label for="adVif">Force des couleurs <span class="val" id="adVifv">45 %</span></label>
       <input type="range" id="adVif" min="0" max="100" step="5" value="45" />
+      <label for="adEsp">Espacement des tons (contraste) <span class="val" id="adEspv">30 %</span></label>
+      <input type="range" id="adEsp" min="0" max="100" step="5" value="30" />
     </div>
 
     <div id="customRow" class="hidden">
@@ -429,6 +431,7 @@ function currentPalette() {
    rouge dans la transcription bitmap. Saturation renforcée (rendu agréable à l'œil)
    et lissage entre les images pour éviter le clignotement de la palette. */
 const adTons = document.getElementById('adTons'), adVif = document.getElementById('adVif');
+const adEsp = document.getElementById('adEsp');
 let adPrev = null, adCache = null, adTick = 0;
 adTons.addEventListener('input', () => {
   document.getElementById('adTonv').textContent = adTons.value;
@@ -436,6 +439,10 @@ adTons.addEventListener('input', () => {
 });
 adVif.addEventListener('input', () => {
   document.getElementById('adVifv').textContent = adVif.value + ' %';
+});
+adEsp.addEventListener('input', () => {
+  document.getElementById('adEspv').textContent = adEsp.value + ' %';
+  adPrev = null; adCache = null;
 });
 function adPalette(d, sw, sh){
   const K = parseInt(adTons.value, 10) || 6;
@@ -474,20 +481,47 @@ function adPalette(d, sw, sh){
     for (let q = 0; q < bx.length - 1; q++) { acc += bx[q][3]; if (acc >= tw / 2) { cut = q + 1; break; } }
     boxes.splice(bi, 1, bx.slice(0, cut), bx.slice(cut));
   }
-  /* couleur moyenne de chaque boîte, saturation renforcée autour du point médian */
+  /* couleur moyenne de chaque boîte (+ poids = importance), saturation renforcée */
   const gain = 1 + 1.2 * vif;
-  let cols = boxes.filter(bx => bx.length).map(bx => {
+  const cands = boxes.filter(bx => bx.length).map(bx => {
     let r = 0, g = 0, b = 0, tw = 0;
     for (const p of bx) { r += p[0] * p[3]; g += p[1] * p[3]; b += p[2] * p[3]; tw += p[3]; }
     const c = [r / tw, g / tw, b / tw];
     const mid = (Math.max(...c) + Math.min(...c)) / 2;
-    return c.map(v => Math.max(0, Math.min(255, Math.round(mid + (v - mid) * gain))));
+    return { c: c.map(v => Math.max(0, Math.min(255, Math.round(mid + (v - mid) * gain)))), w: tw };
   });
-  /* fusion des tons quasi identiques pour ne pas gaspiller d'emplacement */
-  const uniq = [];
-  for (const c of cols)
-    if (!uniq.some(u => Math.abs(u[0] - c[0]) + Math.abs(u[1] - c[1]) + Math.abs(u[2] - c[2]) < 24)) uniq.push(c);
-  cols = uniq.length ? uniq : cols;
+  /* espacement minimal des tons (contraste) : on garde toujours le plus sombre et le
+     plus clair, puis les tons les plus représentés à condition d'être assez loin des autres */
+  /* extrêmes garantis : les 3 % de points les plus sombres et les 3 % les plus clairs
+     de l'image entrent toujours dans la palette, même s'ils sont peu nombreux
+     (sinon une petite zone claire peut disparaître au découpage) */
+  if (pts.length > 20) {
+    const byLum = pts.slice().sort((p, q) => lumOf(p) - lumOf(q));
+    const nE = Math.max(2, Math.round(pts.length * 0.015));
+    const ext = (arr) => {
+      let r = 0, g = 0, b = 0, tw = 0;
+      for (const p of arr) { r += p[0]; g += p[1]; b += p[2]; tw++; }   /* moyenne simple : pas de pondération chromatique ici */
+      return { c: [Math.round(r/tw), Math.round(g/tw), Math.round(b/tw)], w: Infinity };
+    };
+    cands.push(ext(byLum.slice(0, nE)), ext(byLum.slice(-nE)));
+  }
+  const d3 = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+  const minD = 24 + (parseFloat(adEsp.value) || 0) / 100 * 440;
+  let picked = cands;
+  if (minD > 24 && cands.length > 2) {
+    cands.sort((a, b) => lumOf(a.c) - lumOf(b.c));
+    picked = [cands[0], cands[cands.length - 1]];
+    for (const cd of cands.slice(1, -1).sort((a, b) => b.w - a.w)) {
+      if (picked.length >= K) break;
+      if (picked.every(p => d3(p.c, cd.c) >= minD)) picked.push(cd);
+    }
+  } else {
+    const uniq = [];
+    for (const cd of cands)
+      if (!uniq.some(u => d3(u.c, cd.c) < minD)) uniq.push(cd);
+    picked = uniq.length ? uniq : cands;
+  }
+  let cols = picked.map(p => p.c);
   cols.sort((a, b) => lumOf(a) - lumOf(b));
   /* lissage temporel : la palette glisse au lieu de sauter entre deux images */
   if (adPrev && adPrev.length === cols.length)
@@ -863,7 +897,7 @@ document.getElementById('savePreset').addEventListener('click', () => {
     res: resSel.value, dither: dithSel.value,
     halftone: { lineature: lpiIn.value, angle: angIn.value, forme: shapeSel.value },
     palette: palSel.value, c1: c1.value, c2: c2.value, gamma: gamIn.value, boucle: looping,
-    adaptive: { tons: adTons.value, vif: adVif.value },
+    adaptive: { tons: adTons.value, vif: adVif.value, esp: adEsp.value },
     echelle: escSel.value, fps: fpsSel.value, vitesse: spdSel.value,
     zones: {
       on: zos.checked, sky: zSky.value, tol: tolIn.value,
@@ -896,6 +930,7 @@ document.getElementById('presetFile').addEventListener('change', e => {
       if (d.adaptive) {
         if (d.adaptive.tons != null) { adTons.value = d.adaptive.tons; document.getElementById('adTonv').textContent = adTons.value; adPrev = null; }
         if (d.adaptive.vif != null) { adVif.value = d.adaptive.vif; document.getElementById('adVifv').textContent = adVif.value + ' %'; }
+        if (d.adaptive.esp != null) { adEsp.value = d.adaptive.esp; document.getElementById('adEspv').textContent = adEsp.value + ' %'; adPrev = null; adCache = null; }
       }
       if (d.c1) c1.value = d.c1;
       if (d.c2) c2.value = d.c2;
