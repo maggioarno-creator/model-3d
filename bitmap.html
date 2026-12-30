@@ -609,7 +609,7 @@ function adLabelStable(d, sw, sh, gw, gh, ss, centers) {
     const want = raw[s];
     if (want === adLabPrev[s]) { adLabPend[s] = -1; continue; }
     const gx = s % gw, gy = (s / gw) | 0;
-    const i0 = (Math.min(sh - 1, gy * cs) * sw + Math.min(sw - 1, gx * cs)) * 4;
+    const i0 = (Math.min(sh - 1, gy * cs + (cs >> 1)) * sw + Math.min(sw - 1, gx * cs + (cs >> 1))) * 4;
     const r = d[i0], g = d[i0+1], b = d[i0+2];
     const dd = (q) => Math.abs(r - centers[q][0]) + Math.abs(g - centers[q][1]) + Math.abs(b - centers[q][2]);
     if (dd(adLabPrev[s]) <= dd(want) * 1.2 + 10) { adLabPend[s] = -1; continue; }
@@ -744,23 +744,99 @@ function adSegLive(d, sw, sh, pts, vif, gain) {
   for (let s = 0; s < lab.length; s++) map[s] = slotOf[rootOf[comp[s]]];
   adSeg = { map, w: gw, ss, ramps };
 }
-/* segmentation FIXE : centres et palettes issus de l'analyse complète — rapide et stable */
+/* segmentation FIXE : centres et palettes issus de l'analyse complète — rapide et stable.
+   3 verrous de stabilité :
+   1) lissage temporel de l'image d'analyse (le bruit vidéo ne fait plus vibrer la
+      segmentation ; le rendu, lui, reste calculé sur l'image brute) ;
+   2) étiquettes à hystérésis + temporisation (adLabelStable) ;
+   3) suivi des objets : une zone suivie CONSERVE sa rampe d'une image à l'autre,
+      un changement de rampe doit se confirmer 4 images de suite. */
+let adFilt = null, adTrk = null, adOwn = null;
 function adSegFixed(d, sw, sh) {
   if (!adFix) return null;
   const { ss, gw, gh } = adGrid(sw, sh);
-  const lab = adLabelStable(d, sw, sh, gw, gh, ss, adFix.centers);
-  const { comp, comps } = adComps(lab, gw, gh, d, sw, ss, sh);
+  /* lissage temporel de l'image d'analyse (le bruit ne vibre plus ; le rendu reste brut).
+     Première image : on part de l'image elle-même (pas de démarrage assombri). */
+  if (!adFilt || adFilt.length !== d.length) adFilt = Float32Array.from(d);
+  const df = adFilt;
+  for (let i = 0; i < d.length; i++) df[i] = df[i] * 0.35 + d[i] * 0.65;
+  const lab = adLabelStable(df, sw, sh, gw, gh, ss, adFix.centers);
+  const { comp, comps } = adComps(lab, gw, gh, df, sw, ss, sh);
   const { merged } = adMergeComps(comps, comp, lab, gw, gh);
-  const minA = Math.max(30, gw * gh * 0.01);
-  const map = new Int16Array(gw * gh).fill(-1);
+  const minA = Math.max(24, gw * gh * 0.006);
+  /* étiquette majoritaire de chaque zone (même petites : le suivi peut les secourir) */
+  const zones = [];
   for (const cp of merged) {
-    if (cp.area < minA) continue;
-    /* étiquette majoritaire de la zone → rampe fixe de ce centre */
     const cnt = new Int32Array(adFix.ramps.length);
     for (const j of cp.cells) cnt[lab[j]]++;
     let bi = 0;
     for (let q = 1; q < cnt.length; q++) if (cnt[q] > cnt[bi]) bi = q;
-    for (const j of cp.cells) map[j] = bi;
+    zones.push({ cp, dom: bi, ramp: -1, matched: false, trk: null });
+  }
+  /* suivi des objets : appariement position + taille, rampe VERROUILLÉE
+     (un changement de rampe doit se confirmer 4 images de suite) */
+  const key = gw + 'x' + gh + '/' + adFix.centers.length;
+  if (!adTrk || adTrk.key !== key) { adTrk = { key, list: [], nextUid: 1 }; adOwn = null; }
+  if (!adOwn || adOwn.length !== gw * gh) adOwn = new Int32Array(gw * gh);
+  for (const t of adTrk.list) t.hit = false;
+  const radMax = 0.12 * (gw + gh);
+  const taken = new Set();
+  for (const z of zones) {
+    let best = -1, bd = 1e18;
+    for (let q = 0; q < adTrk.list.length; q++) {
+      const t = adTrk.list[q];
+      if (taken.has(q) || t.hit) continue;
+      const dd = Math.hypot(t.x - z.cp.cx, t.y - z.cp.cy);
+      const ar = t.area / Math.max(1, z.cp.area);
+      if (dd < radMax && ar > 0.4 && ar < 2.5 && dd < bd) { bd = dd; best = q; }
+    }
+    if (best >= 0) {
+      taken.add(best);
+      const t = adTrk.list[best];
+      t.hit = true;
+      if (z.dom === t.ramp) { t.pend = -1; t.pendCnt = 0; }
+      else if (t.pend === z.dom) {
+        if (++t.pendCnt >= 4) { t.ramp = z.dom; t.pend = -1; t.pendCnt = 0; }
+      } else { t.pend = z.dom; t.pendCnt = 1; }
+      t.x = z.cp.cx; t.y = z.cp.cy; t.area = z.cp.area; t.seen = 0;
+      z.ramp = t.ramp; z.matched = true; z.trk = t;
+    }
+  }
+  /* nouvelles zones assez grandes → nouveaux objets suivis */
+  for (const z of zones) {
+    if (z.matched || z.cp.area < minA) continue;
+    z.ramp = z.dom; z.matched = true;
+    const t = { x: z.cp.cx, y: z.cp.cy, area: z.cp.area, ramp: z.ramp, pend: -1, pendCnt: 0, seen: 0, hit: true, uid: adTrk.nextUid++ };
+    adTrk.list.push(t);
+    z.trk = t;
+  }
+  /* vieillissement : un objet non revu pendant 3 images est oublié */
+  adTrk.list = adTrk.list.filter(t => {
+    if (t.hit) return true;
+    t.seen = (t.seen || 0) + 1;
+    return t.seen <= 3;
+  });
+  adTrk.list.sort((a, b) => b.area - a.area);
+  if (adTrk.list.length > 8) adTrk.list.length = 8;
+  /* peinture des zones. Grâce de possession : une cellule qui appartenait à un
+     autre objet suivi encore vivant garde SA rampe (une planète momentanément
+     fondue dans le fond ne bascule pas instantanément vers la rampe du fond). */
+  const byUid = new Map(adTrk.list.map(t => [t.uid, t]));
+  const map = new Int16Array(gw * gh).fill(-1);
+  for (const z of zones) {
+    if (!z.matched) continue;
+    for (const j of z.cp.cells) {
+      const o = adOwn[j];
+      if (o && o !== z.trk.uid) {
+        const O = byUid.get(o);
+        /* grâce uniquement si l'ancien propriétaire est en cours de disparition
+           (non revu cette image) : une planète momentanément fondue dans le fond
+           garde sa rampe, mais une zone revenue peut reconquérir ses cellules */
+        if (O && !O.hit) { map[j] = O.ramp; continue; }
+      }
+      map[j] = z.ramp;
+      adOwn[j] = z.trk.uid;
+    }
   }
   return { map, w: gw, ss, ramps: adFix.ramps };
 }
@@ -800,10 +876,10 @@ async function adFixAnalyze() {
   const tBack = video.currentTime;
   video.pause();
   try {
-    const anW = 320, anH = Math.max(2, Math.round(anW * video.videoHeight / video.videoWidth));
+    const anW = 400, anH = Math.max(2, Math.round(anW * video.videoHeight / video.videoWidth));
     if (anCv.width !== anW || anCv.height !== anH) { anCv.width = anW; anCv.height = anH; }
     const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-    const N = dur > 0 ? 72 : 24;
+    const N = dur > 0 ? 120 : 36;   /* analyse approfondie : plus longue mais plus fiable */
     let cloud = [];
     for (let i = 0; i < N; i++) {
       const t = dur > 0 ? Math.min(dur - 0.05, i * dur / N + dur / N / 2) : video.currentTime + i * 0.25;
@@ -811,12 +887,12 @@ async function adFixAnalyze() {
       anctx.drawImage(video, 0, 0, anW, anH);
       const vif = (parseFloat(adVif.value) || 45) / 100;
       const pts = adSamplePts(anctx.getImageData(0, 0, anW, anH).data, anW, anH, vif);
-      const keep = cloud.length < 60000 ? 1 : 6;
+      const keep = cloud.length < 100000 ? 1 : 10;
       for (let q = 0; q < pts.length; q += keep) cloud.push(pts[q]);
       if (!hudErr) hudSet('🔍 Analyse de la vidéo… ' + Math.round((i + 1) / N * 100) + ' %', (i + 1) / N * 100, 'var(--violet)');
       await new Promise(r => setTimeout(r, 0));   /* laisse l'UI respirer */
     }
-    while (cloud.length > 80000) cloud = cloud.filter((_, i) => i % 2 === 0);
+    while (cloud.length > 100000) cloud = cloud.filter((_, i) => i % 2 === 0);
     const gain = 1 + 1.2 * ((parseFloat(adVif.value) || 45) / 100);
     const cols = paletteFromPts(cloud, true);   /* nuage de toute la vidéo, sans lissage */
     const d3c = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
@@ -881,6 +957,7 @@ async function adFixAnalyze() {
     });
     adFix = { sig, cols, centers, ramps };
     adLabKey = '';   /* les centres ont changé : on repart d'une segmentation neuve */
+    adFilt = null; adTrk = null; adOwn = null;   /* lissage et suivi repartent de zéro */
     adCache = null;
     if (!hudErr) showStatus('✅ Analyse terminée — rendu stable');
   } catch (e) {
