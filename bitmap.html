@@ -415,7 +415,9 @@ function hex2rgb(h) {
 }
 function currentPalette() {
   if (palSel.value === 'custom') return [hex2rgb(c1.value), hex2rgb(c2.value)];
-  return PALETTES[palSel.value].map(hex2rgb);
+  if (palSel.value === 'adaptive') return [];   /* calculée image par image dans process() */
+  const p = PALETTES[palSel.value];
+  return p ? p.map(hex2rgb) : [];
 }
 
 /* ---------- palette intelligente : analyse automatique des couleurs fortes ----------
