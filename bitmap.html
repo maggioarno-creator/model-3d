@@ -1190,7 +1190,24 @@ function process() {
     if (adFix && adFix.sig === sig) {
       pal = adFix.cols;                                   /* palettes fixes calculées une fois */
       const sm = adSmooth(d);                             /* image lissée pour la SEGMENTATION seulement */
-      adSeg = adObj.checked ? adSegFixed(sm, sw, sh) : null;
+      if (adObj.checked) {
+        adSeg = adSegFixed(sm, sw, sh);
+        /* CUISSON PAR IMAGE : en pause, la boucle ré-exécute le traitement sur la
+           même image et celle-ci « cuit » (fondus de palette, étiquettes temporisées
+           et suivi convergent) — c'est pourquoi une image à l'arrêt est plus belle
+           que pendant la lecture, où elle ne recevait qu'UN passage. On reproduit
+           donc cette cuisson à CHAQUE image, lecture comprise : on itère la
+           segmentation sur la même image jusqu'à stabilisation (plafond + budget
+           de temps pour ne jamais bloquer l'interface). Le tramage reste calculé
+           une seule fois, sur la segmentation FINALE. */
+        const tCuisson = performance.now();
+        for (let it = 0; it < 40 && adSeg; it++) {
+          if (performance.now() - tCuisson > 250) break;
+          const avant = adSeg.ramps;
+          adSeg = adSegFixed(sm, sw, sh);
+          if (adRampsStables(avant, adSeg.ramps)) break;
+        }
+      } else adSeg = null;
       /* le lissage (sm) ne sert qu'à la segmentation et aux palettes ; le tramage,
          lui, travaille sur l'image BRUTE : la couleur suit exactement la forme,
          aucun pixel ne déborde là où il n'y a pas cette couleur.
@@ -1294,6 +1311,17 @@ function process() {
   ectx.imageSmoothingEnabled = false;
   ectx.imageSmoothingQuality = 'low';
   ectx.drawImage(buf, 0, 0, expCv.width, expCv.height);
+}
+/* les rampes de deux segmentations successives sont-elles stabilisées ?
+   (utilisé par la « cuisson » : on itère sur la même image jusqu'à convergence) */
+function adRampsStables(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].length !== b[i].length) return false;
+    for (let k = 0; k < a[i].length; k++)
+      for (let c = 0; c < 3; c++) if (Math.abs(a[i][k][c] - b[i][k][c]) > 0.6) return false;
+  }
+  return true;
 }
 function lumOf(c) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; }
 function paint(d, j, c) { const i0 = j * 4; d[i0] = c[0]; d[i0+1] = c[1]; d[i0+2] = c[2]; d[i0+3] = 255; }
