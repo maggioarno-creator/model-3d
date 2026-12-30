@@ -17,6 +17,10 @@
   .chk input{ width:auto; }
   @media (max-width:820px){ .wrap{ grid-template-columns:1fr; } }
   .card{ background:var(--card); border:1px solid var(--line); padding:14px; }
+  .card:first-child{ position:relative; }
+  #status{ position:absolute; top:22px; left:22px; z-index:5; max-width:75%; display:none;
+           background:rgba(16,16,24,.9); border:1px solid var(--violet); color:var(--violet);
+           font-family:ui-monospace,monospace; font-size:11px; padding:5px 9px; border-radius:6px; }
   canvas#out{ display:block; width:100%; height:auto; image-rendering:pixelated; background:#000;
               border:1px solid var(--line); }
   .empty{ display:flex; align-items:center; justify-content:center; min-height:220px; color:var(--muted);
@@ -231,24 +235,6 @@
     </div>
   </div>
 
-    <div class="card" id="multiCard">
-    <label class="chk" style="margin-top:0" for="plOn">
-      <input type="checkbox" id="plOn"> Planètes suivies automatiquement (une couleur chacune)
-    </label>
-    <div id="plBody" class="hidden">
-      <label for="plSat">Sensibilité aux couleurs <span class="val" id="plSatv">25 %</span></label>
-      <input type="range" id="plSat" min="5" max="60" step="1" value="25">
-      <label for="plLum">Luminosité minimum <span class="val" id="plLumv">12 %</span></label>
-      <input type="range" id="plLum" min="2" max="50" step="1" value="12">
-      <label class="chk" for="plMine"><input type="checkbox" id="plMine"> Utiliser mes couleurs (dans l'ordre de détection)</label>
-      <div id="plMineBody" class="hidden"><div id="plPairs"></div></div>
-      <div id="plState" style="font-size:11px;color:var(--muted);margin-top:8px"></div>
-      <p style="color:var(--muted);font-size:11px;line-height:1.5;margin:10px 0 0">L'outil analyse la vidéo : chaque
-        tache colorée (ou simplement claire) suffisamment grande est reconnue comme une planète puis suivie image
-        par image. Sa couleur vient d'elle-même (tons clair/sombre automatiques) ou de tes réglages ci-dessus.
-        Le ciel étoilé reste en palette principale. Ajuste la sensibilité si une planète passe inaperçue.</p>
-    </div>
-  </div>
   </div>
 </div>
 
@@ -375,51 +361,6 @@ out.addEventListener('click', e => {
   out.style.cursor = '';
 });
 
-/* ---------- planètes suivies automatiquement (détection par couleur) ---------- */
-const plOn = document.getElementById('plOn'), plBody = document.getElementById('plBody');
-const plSat = document.getElementById('plSat'), plLum = document.getElementById('plLum');
-const plState = document.getElementById('plState'), plMine = document.getElementById('plMine');
-plOn.addEventListener('change', () => {
-  plBody.classList.toggle('hidden', !plOn.checked);
-  plTracks.length = 0;
-});
-plSat.addEventListener('input', () => { document.getElementById('plSatv').textContent = plSat.value + ' %'; });
-plLum.addEventListener('input', () => { document.getElementById('plLumv').textContent = plLum.value + ' %'; });
-plMine.addEventListener('change', () =>
-  document.getElementById('plMineBody').classList.toggle('hidden', !plMine.checked));
-
-/* 6 emplacements de couleur (utilisés si « mes couleurs » est coché) */
-const plUser = [['#ff8888','#5c1414'],['#88ddff','#123a4d'],['#ffd97a','#4d360a'],
-                ['#c89aff','#2a1050'],['#9dffb0','#123c1c'],['#ffb8e6','#40122e']];
-(() => {
-  const host = document.getElementById('plPairs');
-  plUser.forEach((p, i) => {
-    const row = document.createElement('div');
-    row.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:6px';
-    const lab = document.createElement('span');
-    lab.style.cssText = 'font-size:11px;color:var(--muted);min-width:48px';
-    lab.textContent = 'Planète ' + (i + 1);
-    const ca = document.createElement('input'); ca.type = 'color'; ca.value = p[0];
-    ca.style.cssText = 'flex:1;height:26px;width:auto';
-    ca.addEventListener('input', () => { p[0] = ca.value; });
-    const cb = document.createElement('input'); cb.type = 'color'; cb.value = p[1];
-    cb.style.cssText = 'flex:1;height:26px;width:auto';
-    cb.addEventListener('input', () => { p[1] = cb.value; });
-    row.appendChild(lab); row.appendChild(ca); row.appendChild(cb);
-    host.appendChild(row);
-  });
-})();
-
-/* pistes de suivi : { h, grey, x, y, r, t, slot, cl, cd } — identité par teinte, position en secours */
-const plTracks = [], plSlotHue = new Array(12).fill(-1);
-let plCount = 0;
-function pltDistHue(a, b){ const d = Math.abs(a - b); return Math.min(d, 1 - d); }
-function pltDerive(rgb){   /* tons clair / sombre générés depuis la couleur moyenne de la planète */
-  const l = Math.max(1, lumOf(rgb));
-  return [rgb.map(v => Math.min(255, Math.round(v * 235 / l))),
-          rgb.map(v => Math.min(255, Math.round(v * 40 / l)))];
-}
-
 let looping = true;
 
 /* ---------- UI basique ---------- */
@@ -460,6 +401,8 @@ function loadVideo(f){
   video.dataset.url = URL.createObjectURL(f);
   video.src = video.dataset.url;
   video.loop = looping;
+  adCache = null; adPrev = null;
+  showStatus('⏳ Chargement de la vidéo…', true);
   video.play().catch(()=>{});
   playBtn.disabled = false; play2.disabled = false; recBtn.disabled = false; pngBtn.disabled = false;
   holder.style.display = 'none'; out.style.display = 'block';
@@ -481,10 +424,10 @@ function currentPalette() {
    rouge dans la transcription bitmap. Saturation renforcée (rendu agréable à l'œil)
    et lissage entre les images pour éviter le clignotement de la palette. */
 const adTons = document.getElementById('adTons'), adVif = document.getElementById('adVif');
-let adPrev = null;
+let adPrev = null, adCache = null, adTick = 0;
 adTons.addEventListener('input', () => {
   document.getElementById('adTonv').textContent = adTons.value;
-  adPrev = null;
+  adPrev = null; adCache = null;
 });
 adVif.addEventListener('input', () => {
   document.getElementById('adVifv').textContent = adVif.value + ' %';
@@ -502,6 +445,7 @@ function adPalette(d, sw, sh){
     const chroma = mx > 0 ? (mx - mn) / mx : 0;
     pts.push([r, g, b, 1 + 3 * vif * chroma]);
   }
+  if (!pts.length) pts.push([32, 28, 44, 1]);   /* image vide : ton de secours */
   /* median cut : on coupe toujours la boîte de plus grande variance (pondérée) */
   let boxes = [pts];
   while (boxes.length < K) {
@@ -604,7 +548,11 @@ function process() {
   const d = img.data;
 
   let pal = currentPalette();
-  if (palSel.value === 'adaptive' && video.readyState >= 2) pal = adPalette(d, sw, sh);
+  if (palSel.value === 'adaptive' && video.readyState >= 2) {
+    adTick++;
+    if (!adCache || adTick % 2 === 1) adCache = adPalette(d, sw, sh);   /* analyse 1 image sur 2 */
+    pal = adCache;
+  }
   const ramp = pal.slice().sort((a, b) => lumOf(a) - lumOf(b));
   const n = Math.min(ramp.length, 8), m = n - 1;
   const gam = parseFloat(gamIn.value);
@@ -624,131 +572,6 @@ function process() {
     rampSub = [hex2rgb(zSub1.value), hex2rgb(zSub2.value)].sort((a, b) => lumOf(a) - lumOf(b));
   }
 
-  /* planètes suivies automatiquement : détection par couleur + suivi image par image */
-  let plMap = null, plPairs = null;
-  if (plOn.checked && video.readyState >= 2) {
-    const satMin = (parseFloat(plSat.value) || 25) / 100;
-    const lumMin = (parseFloat(plLum.value) || 12) / 100;
-    const lumBr = lumMin + 0.3;   /* objets clairs : planètes grises / hautes lumières */
-    const t = video.currentTime || 0;
-    const hueOf = i0 => {
-      const r = d[i0] / 255, g = d[i0+1] / 255, b = d[i0+2] / 255;
-      const mx = Math.max(r, g, b), mn = Math.min(r, g, b), ch = mx - mn;
-      const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      if (l < lumMin) return null;
-      if (ch < satMin * mx) return l >= lumBr ? { h: 0, grey: true } : null;
-      let h = mx === r ? ((g - b) / ch) % 6 : mx === g ? (b - r) / ch + 2 : (r - g) / ch + 4;
-      h /= 6; if (h < 0) h += 1;
-      return { h, grey: false };
-    };
-    const lab = new Int16Array(sw * sh).fill(-1);
-    const comps = [];
-    const stack = new Int32Array(sw * sh);
-    for (let s = 0; s < sw * sh; s++) {
-      if (lab[s] !== -1) continue;
-      if (!hueOf(s * 4)) continue;
-      const id = comps.length;
-      let sp = 0; stack[sp++] = s; lab[s] = id;
-      let ar = 0, sumr = 0, sumg = 0, sumb = 0, sumx = 0, sumy = 0;
-      while (sp) {
-        const j = stack[--sp], x = j % sw, y = (j / sw) | 0, i1 = j * 4;
-        ar++; sumr += d[i1]; sumg += d[i1+1]; sumb += d[i1+2]; sumx += x; sumy += y;
-        if (x > 0      && lab[j - 1]  === -1 && hueOf((j - 1)  * 4)) { lab[j - 1]  = id; stack[sp++] = j - 1; }
-        if (x + 1 < sw && lab[j + 1]  === -1 && hueOf((j + 1)  * 4)) { lab[j + 1]  = id; stack[sp++] = j + 1; }
-        if (y > 0      && lab[j - sw] === -1 && hueOf((j - sw) * 4)) { lab[j - sw] = id; stack[sp++] = j - sw; }
-        if (y + 1 < sh && lab[j + sw] === -1 && hueOf((j + sw) * 4)) { lab[j + sw] = id; stack[sp++] = j + sw; }
-      }
-      const rgbm = [sumr / ar / 255, sumg / ar / 255, sumb / ar / 255];
-      const mxm = Math.max(rgbm[0], rgbm[1], rgbm[2]), mnm = Math.min(rgbm[0], rgbm[1], rgbm[2]);
-      const chm = mxm - mnm, grey = chm < satMin * mxm;
-      let hm = 0;
-      if (!grey && chm > 0) {
-        hm = mxm === rgbm[0] ? ((rgbm[1] - rgbm[2]) / chm) % 6 : mxm === rgbm[1] ? (rgbm[2] - rgbm[0]) / chm + 2 : (rgbm[0] - rgbm[1]) / chm + 4;
-        hm /= 6; if (hm < 0) hm += 1;
-      }
-      comps.push({ x: sumx / ar, y: sumy / ar, area: ar, rFit: Math.sqrt(ar / Math.PI),
-                   rgb: rgbm, h: hm, grey, sat: mxm > 0 ? chm / mxm : 0 });
-    }
-    /* pistes expirées → nettoyage */
-    for (let i = plTracks.length - 1; i >= 0; i--) if (t - plTracks[i].t > 0.8) plTracks.splice(i, 1);
-    /* les plus grosses taches d'abord (les étoiles, trop petites, sont ignorées), 6 maximum */
-    const order = comps.map((c, i) => ({ i, a: c.area })).filter(o => o.a >= 5)
-      .sort((a, b) => b.a - a.a).slice(0, 6).map(o => o.i);
-    const compTrack = new Int16Array(comps.length).fill(-1);
-    const prs = [];
-    order.forEach(qi => {
-      const cp = comps[qi];
-      plTracks.forEach((tr, ti) => {
-        const hd = cp.grey ? 0 : pltDistHue(cp.h, tr.h);
-        const dn = Math.hypot(cp.x - tr.x, cp.y - tr.y) / (Math.max(2, tr.r + cp.rFit) + 4);
-        if (hd > 0.14 && dn > 1.6) return;
-        prs.push({ qi, ti, sc: hd * 2 + dn });
-      });
-    });
-    prs.sort((a, b) => a.sc - b.sc);
-    const taken = new Set();
-    for (const q of prs) {
-      if (compTrack[q.qi] !== -1 || taken.has(q.ti)) continue;
-      compTrack[q.qi] = q.ti; taken.add(q.ti);
-    }
-    /* taches non rapprochées → nouvelles pistes (numéro stable grâce à la mémoire de teinte) */
-    order.forEach(qi => {
-      const cp = comps[qi];
-      if (compTrack[qi] !== -1) return;
-      const key = Math.round(cp.h * 12) % 12;
-      let slot = !cp.grey && plSlotHue[key] >= 0 ? plSlotHue[key] : -1;
-      if (slot < 0 || plTracks.some(tr => tr.slot === slot)) {
-        slot = 0;
-        while (slot < 6 && plTracks.some(tr => tr.slot === slot)) slot++;
-      }
-      if (slot >= 6) return;          /* trop de planètes : celle-ci reste en palette principale */
-      if (!cp.grey) plSlotHue[key] = slot;
-      plTracks.push({ h: cp.h, grey: cp.grey, x: cp.x, y: cp.y, r: cp.rFit, t, slot, cl: null, cd: null });
-      compTrack[qi] = plTracks.length - 1;
-    });
-    /* mise à jour des pistes (position + couleur du ton clair/sombre de la planète) */
-    order.forEach(qi => {
-      const cp = comps[qi], ti = compTrack[qi];
-      if (ti < 0) return;
-      const tr = plTracks[ti], pr = pltDerive([cp.rgb[0] * 255, cp.rgb[1] * 255, cp.rgb[2] * 255]);
-      tr.x = cp.x; tr.y = cp.y; tr.r = cp.rFit; tr.t = t;
-      if (!cp.grey) tr.h = cp.h;
-      tr.grey = cp.grey;
-      tr.cl = pr[0]; tr.cd = pr[1];
-    });
-    /* carte pixel → numéro de planète : silhouette exacte, puis disque ajusté (côté sombre, galbes) */
-    plMap = new Int16Array(sw * sh).fill(-1);
-    for (let j = 0; j < plMap.length; j++) {
-      const li = lab[j];
-      if (li >= 0 && compTrack[li] >= 0) plMap[j] = plTracks[compTrack[li]].slot;
-    }
-    for (const qi of order) {
-      const ti = compTrack[qi]; if (ti < 0) continue;
-      const cp = comps[qi], cx = cp.x, cy = cp.y, rp = Math.max(1, cp.rFit * 1.12);
-      for (let y = Math.max(0, Math.floor(cy - rp)); y <= Math.min(sh - 1, Math.ceil(cy + rp)); y++) {
-        const dy2 = (y + 0.5 - cy) ** 2;
-        for (let x = Math.max(0, Math.floor(cx - rp)); x <= Math.min(sw - 1, Math.ceil(cx + rp)); x++) {
-          const j = y * sw + x;
-          if (plMap[j] === -1 && (x + 0.5 - cx) ** 2 + dy2 <= rp * rp) plMap[j] = plTracks[ti].slot;
-        }
-      }
-    }
-    /* couleurs par emplacement (automatiques d'après la planète, ou les tiennes) */
-    plPairs = new Array(6).fill(null);
-    const seenCols = new Set();
-    plTracks.forEach(tr => {
-      if (seenCols.has(tr.slot)) return;
-      seenCols.add(tr.slot);
-      plPairs[tr.slot] = plMine.checked
-        ? [hex2rgb(plUser[tr.slot][0]), hex2rgb(plUser[tr.slot][1])].sort((a, b) => lumOf(a) - lumOf(b))
-        : [tr.cd, tr.cl];
-    });
-    plCount = seenCols.size;
-    plState.textContent = plCount
-      ? '✅ ' + plCount + ' planète' + (plCount > 1 ? 's' : '') + ' suivie' + (plCount > 1 ? 's' : '') + ' — une couleur chacune'
-      : 'Aucune planète détectée pour l’instant… (augmente la luminosité minimum ou baisse la sensibilité aux couleurs)';
-  }
-
   if (mode === 'diffusion') {
     const f = new Float32Array(sw * sh);
     for (let j = 0, i = 0; j < f.length; j++, i += 4)
@@ -756,8 +579,7 @@ function process() {
     for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
       const j = y * sw + x;
       const old = Math.min(1, Math.max(0, f[j]));
-      const pg = plMap ? plMap[j] : -1;
-      const mm = pg >= 0 ? 1 : (msk ? 1 : m);
+      const mm = msk ? 1 : m;
       let k = Math.floor(old * mm);
       if (old * mm - k > 0.5 && k < mm) k++;
       const err = old - k / mm;
@@ -767,7 +589,7 @@ function process() {
                              f[j + sw]     += err * 5 / 16;
         if (x + 1 < sw)      f[j + sw + 1] += err * 1 / 16;
       }
-      paint(d, j, pg >= 0 ? plPairs[pg][k] : msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
+      paint(d, j, msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
     }
   } else if (mode === 'halftone') {
     buildSpotLUT();
@@ -780,23 +602,21 @@ function process() {
       const l = Math.pow((0.2126 * d[i0] + 0.7152 * d[i0+1] + 0.0722 * d[i0+2]) / 255, gam);
       const u = (x * cs + y * sn) * inv, v = (y * cs - x * sn) * inv;
       const fx = (u - Math.floor(u)) * 2 - 1, fy = (v - Math.floor(v)) * 2 - 1;
-      const pg = plMap ? plMap[j] : -1;
-      const mm = pg >= 0 ? 1 : (msk ? 1 : m);
+      const mm = msk ? 1 : m;
       const base = l * mm;
       let k = Math.floor(base); if (k < 0) k = 0; else if (k > mm) k = mm;
       if (k < mm && spot(fx, fy) < spotSorted[(base - k) * 4095 | 0]) k++;
-      paint(d, j, pg >= 0 ? plPairs[pg][k] : msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
+      paint(d, j, msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
     }
   } else {
     for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
       const j = y * sw + x, i0 = j * 4;
-      const pg = plMap ? plMap[j] : -1;
-      const mm = pg >= 0 ? 1 : (msk ? 1 : m);
+      const mm = msk ? 1 : m;
       const l = Math.pow((0.2126 * d[i0] + 0.7152 * d[i0+1] + 0.0722 * d[i0+2]) / 255, gam) * mm;
       let k = Math.floor(l); if (k < 0) k = 0;
       const frac = l - k;
       if (k < mm && (mode === 'none' ? frac > 0.5 : frac > bayerT(x, y))) k++;
-      paint(d, j, pg >= 0 ? plPairs[pg][k] : msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
+      paint(d, j, msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
     }
   }
   if (msk && zed.checked) {
@@ -809,17 +629,6 @@ function process() {
   }
   bctx.putImageData(img, 0, 0);
   ctx.drawImage(buf, 0, 0);
-  if (plOn.checked && plTracks.length) {
-    ctx.save(); ctx.setLineDash([4, 3]); ctx.lineWidth = 1;
-    plTracks.forEach((tr) => {
-      const g = tr.cl || [165, 139, 250];
-      ctx.strokeStyle = 'rgba(' + Math.round(g[0]) + ',' + Math.round(g[1]) + ',' + Math.round(g[2]) + ',0.95)';
-      ctx.beginPath();
-      ctx.arc(tr.x * sw, tr.y * sh, Math.max(2, tr.r), 0, Math.PI * 2);
-      ctx.stroke();
-    });
-    ctx.restore();
-  }
 
   const esc = parseInt(escSel.value, 10) || 4;
   if (expCv.width !== sw * esc || expCv.height !== sh * esc) {
@@ -1055,10 +864,6 @@ document.getElementById('savePreset').addEventListener('click', () => {
       skyClaire: zSky1.value, skySombre: zSky2.value,
       subClaire: zSub1.value, subSombre: zSub2.value,
       contour: zed.checked, couleurContour: zEdgeCol.value
-    },
-    planetes: {
-      on: plOn.checked, sat: plSat.value, lum: plLum.value, mine: plMine.checked,
-      paires: plUser.map(p => [p[0], p[1]])
     }
   };
   const a = document.createElement('a');
@@ -1105,26 +910,50 @@ document.getElementById('presetFile').addEventListener('change', e => {
         document.getElementById('edgeColRow').classList.toggle('hidden', !zed.checked);
         if (d.zones.couleurContour) zEdgeCol.value = d.zones.couleurContour;
       }
-      if (d.planetes) {
-        plOn.checked = !!d.planetes.on;
-        plBody.classList.toggle('hidden', !plOn.checked);
-        if (d.planetes.sat != null) { plSat.value = d.planetes.sat; document.getElementById('plSatv').textContent = plSat.value + ' %'; }
-        if (d.planetes.lum != null) { plLum.value = d.planetes.lum; document.getElementById('plLumv').textContent = plLum.value + ' %'; }
-        plMine.checked = !!d.planetes.mine;
-        document.getElementById('plMineBody').classList.toggle('hidden', !plMine.checked);
-        (d.planetes.paires || []).forEach((p, i) => { if (plUser[i]) { plUser[i][0] = p[0]; plUser[i][1] = p[1]; } });
-        document.querySelectorAll('#plPairs input[type=color]').forEach((el, i) => { el.value = plUser[(i / 2) | 0][i % 2]; });
-      }
     } catch (err) { alert('Preset invalide.'); }
   });
 });
+
+/* ---------- état visible : chargement / traitement / erreurs ---------- */
+const statusEl = document.createElement('div');
+statusEl.id = 'status';
+document.querySelector('.wrap .card').appendChild(statusEl);
+let statusSticky = false, statusTimer = null, lastSlow = 0;
+function showStatus(msg, sticky){
+  statusEl.textContent = msg;
+  statusEl.style.display = 'block';
+  statusSticky = !!sticky;
+  clearTimeout(statusTimer);
+  if (!sticky) statusTimer = setTimeout(() => { statusEl.style.display = 'none'; }, 900);
+}
+function hideStatus(){
+  if (statusSticky) return;
+  statusEl.style.display = 'none';
+}
+video.addEventListener('loadeddata', () => { statusSticky = false; hideStatus(); });
+video.addEventListener('canplay', hideStatus);
+video.addEventListener('waiting', () => showStatus('⏳ Mémoire tampon vidéo…'));
+video.addEventListener('error', () => showStatus('⚠️ Impossible de lire cette vidéo (codec non supporté par le navigateur).', true));
 
 /* ---------- processing loop (limité par le fps de sortie) ---------- */
 let lastFrame = 0;
 function loop(ts) {
   const target = 1000 / (parseInt(fpsSel.value, 10) || 30);
   if (!lastFrame || ts - lastFrame >= target - 2) {
-    lastFrame = ts; process(); updateTime();
+    lastFrame = ts;
+    const t0 = performance.now();
+    try { process(); } catch (err) {
+      showStatus('⚠️ Erreur de traitement : ' + err.message, true);
+      console.error(err);
+    }
+    updateTime();
+    const dt = performance.now() - t0;
+    if (dt > 60) {
+      lastSlow = performance.now();
+      showStatus('⏳ Traitement : ' + Math.round(dt) + ' ms/image — baisse la résolution interne ou le FPS de sortie');
+    } else if (performance.now() - lastSlow > 1200) {
+      hideStatus();
+    }
   }
   requestAnimationFrame(loop);
 }
