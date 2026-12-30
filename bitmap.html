@@ -817,10 +817,11 @@ function adSmooth(d) {
   if (!adFilt || adFilt.length !== d.length) adFilt = Float32Array.from(d);
   const df = adFilt;
   for (let i = 0; i < d.length; i++) {
-    /* lissage ADAPTATIF : un petit écart = du bruit vidéo → lissé très fort
-       (plus rien ne scintille) ; un grand écart = du vrai mouvement → suivi
-       rapide (pas de traînée molle sur les objets qui se déplacent) */
-    const a = Math.abs(d[i] - df[i]) < 14 ? 0.22 : 0.65;
+    /* lissage ADAPTATIF (utilisé UNIQUEMENT pour la segmentation et les palettes,
+       jamais pour le tramage — la couleur doit suivre la forme au pixel près) :
+       un petit écart = du bruit vidéo → lissé ; un grand écart = du vrai mouvement
+       → suivi rapide (mémoire courte, pas de décalage) */
+    const a = Math.abs(d[i] - df[i]) < 14 ? 0.45 : 0.75;
     df[i] = df[i] * (1 - a) + d[i] * a;
   }
   const out = new Uint8ClampedArray(d.length);
@@ -1039,7 +1040,7 @@ async function adFixAnalyze() {
     });
     adFix = { sig, cols, centers, ramps };
     adLabKey = '';   /* les centres ont changé : on repart d'une segmentation neuve */
-    adFilt = null; adTrk = null; adOutF = null;   /* lissages et suivi repartent de zéro */
+    adFilt = null; adTrk = null;   /* lissage et suivi repartent de zéro */
     adCache = null;
     if (!hudErr) showStatus('✅ Analyse terminée — rendu stable');
   } catch (e) {
@@ -1052,21 +1053,6 @@ async function adFixAnalyze() {
   if (wasPlaying) video.play();
 }
 adAnaBtn.addEventListener('click', () => { adFix = null; adFixAnalyze(); });
-
-/* lissage temporel de l'image finale (Rendu posé) : bruite à 35 % d'image neuve */
-let adOutF = null, adLisseActif = false;
-function adLisseOut(d) {
-  if (!adOutF || adOutF.length !== d.length) adOutF = Float32Array.from(d);
-  const f = adOutF;
-  for (let i = 0; i < d.length; i += 4) {
-    f[i]     = f[i]     * 0.65 + d[i]     * 0.35;
-    f[i + 1] = f[i + 1] * 0.65 + d[i + 1] * 0.35;
-    f[i + 2] = f[i + 2] * 0.65 + d[i + 2] * 0.35;
-    d[i]     = f[i]     + 0.5;
-    d[i + 1] = f[i + 1] + 0.5;
-    d[i + 2] = f[i + 2] + 0.5;
-  }
-}
 
 /* ---------- Bayer ---------- */
 const B4 = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
@@ -1125,7 +1111,6 @@ function process() {
   const d = img.data;
 
   let pal = currentPalette();
-  adLisseActif = false;   /* vrai seulement si le rendu stable (analyse faite) est utilisé */
   if (palSel.value === 'adaptive' && video.readyState >= 2) {
     const sig = adSig();
     /* analyse complète pas encore faite (ou réglages changés) → on la lance ;
@@ -1133,10 +1118,14 @@ function process() {
     if ((!adFix || adFix.sig !== sig) && !adAnalyzing) adFixAnalyze();
     if (adFix && adFix.sig === sig) {
       pal = adFix.cols;                                   /* palettes fixes calculées une fois */
-      const sm = adSmooth(d);                             /* image posée (lissée dans le temps) */
+      const sm = adSmooth(d);                             /* image lissée pour la SEGMENTATION seulement */
       adSeg = adObj.checked ? adSegFixed(sm, sw, sh) : null;
-      for (let i = 0; i < d.length; i++) d[i] = sm[i];    /* le tramage travaille sur l'image lissée */
-      adLisseActif = true;
+      /* le lissage (sm) ne sert qu'à la segmentation et aux palettes ; le tramage,
+         lui, travaille sur l'image BRUTE : la couleur suit exactement la forme,
+         aucun pixel ne déborde là où il n'y a pas cette couleur.
+         EXCEPTION : la diffusion (Floyd–Steinberg) amplifie le bruit ×8 — elle
+         seule tramme l'image lissée, sinon elle scintille de partout. */
+      if (dithSel.value === 'diffusion') for (let i = 0; i < d.length; i++) d[i] = sm[i];
     } else {
       adTick++;
       if (!adCache || adTick % 2 === 1) adCache = adPalette(d, sw, sh);
@@ -1222,11 +1211,8 @@ function process() {
         paint(d, j, ec);
     }
   }
-  /* lissage temporel de l'image FINALE tramée : toute bascule (étiquette, rampe,
-     retour au fond) se fait en 2–3 images au lieu d'un coup — plus aucun pop.
-     Une scène statique converge vers elle-même (tramage net), un objet qui bouge
-     ne laisse qu'un sillage de 2–3 images. */
-  if (adLisseActif) adLisseOut(d);
+  /* (le lissage temporel de l'image finale a été retiré : il créait un sillage
+     flou derrière les planètes — la couleur doit suivre la forme au pixel près) */
   bctx.putImageData(img, 0, 0);
   ctx.drawImage(buf, 0, 0);
 
