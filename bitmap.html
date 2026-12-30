@@ -509,6 +509,60 @@ function mcTones(arr, nT, gain) {
   }
   return tones;
 }
+/* ARRONDI de la carte d'objets : 1) vote de majorité 3×3 (les bords deviennent
+   réguliers et arrondis, les isolats disparaissent) ; 2) débordement — une cellule
+   de fond collée à au moins 2 cellules du même objet rejoint cet objet, ce qui
+   évite les franges noires du fond sur le contour des planètes. */
+function adArrondi(map, gw, gh) {
+  const src = Int16Array.from(map);
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+    const j = y * gw + x;
+    const cnt = new Map();
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+      const v = src[ny * gw + nx];
+      cnt.set(v, (cnt.get(v) || 0) + 1);
+    }
+    let bv = src[j], bc = cnt.get(src[j]) || 0;
+    for (const [v, c] of cnt) if (c > bc) { bc = c; bv = v; }
+    map[j] = bv;
+  }
+  const src2 = Int16Array.from(map);
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+    const j = y * gw + x;
+    if (src2[j] >= 0) continue;
+    const cnt = new Map();
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+      const v = src2[ny * gw + nx];
+      if (v >= 0) cnt.set(v, (cnt.get(v) || 0) + 1);
+    }
+    let bv = -1, bc = 1;
+    for (const [v, c] of cnt) if (c > bc) { bc = c; bv = v; }
+    if (bv >= 0) map[j] = bv;
+  }
+  return map;
+}
+/* ZÉRO noir sur un objet coloré : tous les tons sombres d'un objet dont la moyenne
+   est chromatique sont reconstruits comme SA teinte assombrie (l'ombre d'une
+   planète verte est vert foncé, jamais noir). Un objet gris/blanc garde le droit
+   au noir (fond, étoiles). */
+function adTeinteTons(t, meanC) {
+  const mxM = Math.max(...meanC), mnM = Math.min(...meanC);
+  if (mxM <= 45 || (mxM - mnM) / mxM < 0.18) return t;
+  const mxHi = Math.max(...t[t.length - 1]);
+  const n = t.length;
+  for (let k = 0; k < n - 1; k++) {
+    const mxT = Math.max(...t[k]);
+    /* plancher progressif : 25 % → 65 % du ton clair — l'ombre garde la couleur */
+    const lvl = Math.max(mxT, mxHi * (0.25 + 0.4 * k / Math.max(1, n - 2)));
+    t[k] = meanC.map(v => Math.max(1, Math.round(v / mxM * lvl)));
+  }
+  return t;
+}
 /* palette globale depuis un nuage de points (avec extrêmes garantis + espacement) */
 function paletteFromPts(pts, noSmooth) {
   const K = parseInt(adTons.value, 10) || 6;
@@ -734,7 +788,12 @@ function adSegLive(d, sw, sh, pts, vif, gain) {
           pix.push([r, g, b, 1 + 3 * vif * chroma]);
         }
     }
-    const t = mcTones(pix, 4, gain);
+    let t = mcTones(pix, 4, gain);
+    if (t.length >= 2) {
+      let mr = 0, mg = 0, mb = 0;
+      for (const p of pix) { mr += p[0]; mg += p[1]; mb += p[2]; }
+      t = adTeinteTons(t, [mr / pix.length, mg / pix.length, mb / pix.length]);
+    }
     return t.length ? t : [[0, 0, 0], [255, 255, 255]];
   });
   if (adSegPrev && adSegPrev.length === ramps.length && adSegPrev[0].length === ramps[0].length)
@@ -742,7 +801,7 @@ function adSegLive(d, sw, sh, pts, vif, gain) {
   adSegPrev = ramps;
   const map = new Int16Array(gw * gh);
   for (let s = 0; s < lab.length; s++) map[s] = slotOf[rootOf[comp[s]]];
-  adSeg = { map, w: gw, ss, ramps };
+  adSeg = { map: adArrondi(map, gw, gh), w: gw, ss, ramps };
 }
 /* segmentation FIXE : centres et palettes issus de l'analyse complète — rapide et stable.
    3 verrous de stabilité :
@@ -870,7 +929,7 @@ function adSegFixed(d, sw, sh) {
     for (const j of z.cp.cells) map[j] = s;
   }
   const uids = adTrk.list.map(t => (t.hit ? t.uid : -1));
-  return { map, w: gw, ss, ramps, uids };
+  return { map: adArrondi(map, gw, gh), w: gw, ss, ramps, uids };
 }
 
 /* palette intelligente : version DIRECTE (une image) */
@@ -974,25 +1033,13 @@ async function adFixAnalyze() {
       /* pas de noir pur sur un objet coloré : si son ton le plus sombre est quasi
          noir alors que l'objet est clair et coloré, on le relève en gardant la teinte
          (l'ombre d'une planète verte doit rester verte, jamais noire) */
-      const mxHi = Math.max(...t[t.length - 1]);
       let mr = 0, mg = 0, mb = 0, tw = 0;
       for (const p of assign[q]) { mr += p[0]; mg += p[1]; mb += p[2]; tw++; }
-      const meanC = [mr / tw, mg / tw, mb / tw];
-      const mxM = Math.max(...meanC), mnM = Math.min(...meanC);
-      if (mxM > 45 && tw > 8 && (mxM - mnM) / mxM > 0.35) {
-        const seuil = mxHi * 0.22;
-        for (let k = 0; k < t.length - 1; k++) {
-          const mxT = Math.max(...t[k]);
-          const lvl = seuil * (k + 1) / (t.length - 1);   /* gradation progressive */
-          if (mxT < lvl)   /* l'ombre d'un objet coloré = sa teinte, assombrie — jamais du noir */
-            t[k] = meanC.map(v => Math.max(1, Math.round(v / mxM * lvl)));
-        }
-      }
-      return t;
+      return adTeinteTons(t, [mr / tw, mg / tw, mb / tw]);
     });
     adFix = { sig, cols, centers, ramps };
     adLabKey = '';   /* les centres ont changé : on repart d'une segmentation neuve */
-    adFilt = null; adTrk = null;   /* lissage et suivi repartent de zéro */
+    adFilt = null; adTrk = null; adOutF = null;   /* lissages et suivi repartent de zéro */
     adCache = null;
     if (!hudErr) showStatus('✅ Analyse terminée — rendu stable');
   } catch (e) {
@@ -1005,6 +1052,21 @@ async function adFixAnalyze() {
   if (wasPlaying) video.play();
 }
 adAnaBtn.addEventListener('click', () => { adFix = null; adFixAnalyze(); });
+
+/* lissage temporel de l'image finale (Rendu posé) : bruite à 35 % d'image neuve */
+let adOutF = null;
+function adLisseOut(d) {
+  if (!adOutF || adOutF.length !== d.length) adOutF = Float32Array.from(d);
+  const f = adOutF;
+  for (let i = 0; i < d.length; i += 4) {
+    f[i]     = f[i]     * 0.65 + d[i]     * 0.35;
+    f[i + 1] = f[i + 1] * 0.65 + d[i + 1] * 0.35;
+    f[i + 2] = f[i + 2] * 0.65 + d[i + 2] * 0.35;
+    d[i]     = f[i]     + 0.5;
+    d[i + 1] = f[i + 1] + 0.5;
+    d[i + 2] = f[i + 2] + 0.5;
+  }
+}
 
 /* ---------- Bayer ---------- */
 const B4 = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
@@ -1158,6 +1220,11 @@ function process() {
         paint(d, j, ec);
     }
   }
+  /* lissage temporel de l'image FINALE tramée : toute bascule (étiquette, rampe,
+     retour au fond) se fait en 2–3 images au lieu d'un coup — plus aucun pop.
+     Une scène statique converge vers elle-même (tramage net), un objet qui bouge
+     ne laisse qu'un sillage de 2–3 images. */
+  if (adFix && adFix.sig === sig) adLisseOut(d);
   bctx.putImageData(img, 0, 0);
   ctx.drawImage(buf, 0, 0);
 
