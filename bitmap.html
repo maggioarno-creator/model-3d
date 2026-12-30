@@ -163,6 +163,7 @@
       <input type="range" id="adVif" min="0" max="100" step="5" value="45" />
       <label for="adEsp">Espacement des tons (contraste) <span class="val" id="adEspv">30 %</span></label>
       <input type="range" id="adEsp" min="0" max="100" step="5" value="30" />
+      <label class="chk" for="adObj"><input type="checkbox" id="adObj" checked /> Une palette par objet (chaque planète garde sa couleur)</label>
     </div>
 
     <div id="customRow" class="hidden">
@@ -432,18 +433,22 @@ function currentPalette() {
    et lissage entre les images pour éviter le clignotement de la palette. */
 const adTons = document.getElementById('adTons'), adVif = document.getElementById('adVif');
 const adEsp = document.getElementById('adEsp');
+const adObj = document.getElementById('adObj');
 let adPrev = null, adCache = null, adTick = 0;
+let adSeg = null, adSegPrev = null;   /* segmentation spatiale : map + rampe 2 tons par objet */
 adTons.addEventListener('input', () => {
   document.getElementById('adTonv').textContent = adTons.value;
-  adPrev = null; adCache = null;
+  adPrev = null; adCache = null; adSegPrev = null;
 });
 adVif.addEventListener('input', () => {
   document.getElementById('adVifv').textContent = adVif.value + ' %';
+  adSegPrev = null;
 });
 adEsp.addEventListener('input', () => {
   document.getElementById('adEspv').textContent = adEsp.value + ' %';
   adPrev = null; adCache = null;
 });
+adObj.addEventListener('change', () => { adSeg = null; adSegPrev = null; });
 function adPalette(d, sw, sh){
   const K = parseInt(adTons.value, 10) || 6;
   const vif = (parseFloat(adVif.value) || 45) / 100;
@@ -527,6 +532,76 @@ function adPalette(d, sw, sh){
   if (adPrev && adPrev.length === cols.length)
     cols = cols.map((c, i) => c.map((v, k) => Math.round(adPrev[i][k] * 0.35 + v * 0.65)));
   adPrev = cols;
+
+  /* ---- segmentation spatiale : chaque grande zone de couleur (planète, ciel)
+     est repérée et reçoit sa propre rampe de 2 tons dérivée de SA teinte ---- */
+  adSeg = null;
+  if (adObj.checked) {
+    const ss = (() => { let s = 1; while (s * 320 < sw && s < 16) s *= 2; return s; })();   /* puissance de 2 : décalage >> possible */
+    const gw = Math.ceil(sw / ss), gh = Math.ceil(sh / ss);
+    /* 1) chaque cellule → ton de la palette le plus proche */
+    const lab = new Int16Array(gw * gh);
+    for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+      const x = Math.min(sw - 1, gx * ss + (ss >> 1)), y = Math.min(sh - 1, gy * ss + (ss >> 1));
+      const i0 = (y * sw + x) * 4;
+      const r = d[i0], g = d[i0+1], b = d[i0+2];
+      let bi = 0, bd = 1e9;
+      for (let q = 0; q < cols.length; q++) {
+        const c = cols[q];
+        const dd = Math.abs(r - c[0]) + Math.abs(g - c[1]) + Math.abs(b - c[2]);
+        if (dd < bd) { bd = dd; bi = q; }
+      }
+      lab[gy * gw + gx] = bi;
+    }
+    /* 2) composantes connexes (4-connexité) par ton */
+    const comp = new Int16Array(gw * gh).fill(-1);
+    const stack = new Int32Array(gw * gh);
+    const comps = [];
+    for (let s = 0; s < lab.length; s++) {
+      if (comp[s] >= 0) continue;
+      const id = comps.length, tone = lab[s];
+      let sp = 0, area = 0, sx = 0, sy = 0, r = 0, g = 0, b = 0;
+      stack[sp++] = s; comp[s] = id;
+      while (sp) {
+        const j = stack[--sp]; area++;
+        const jx = j % gw, jy = (j / gw) | 0;
+        sx += jx; sy += jy;
+        const i0 = (Math.min(sh - 1, jy * ss) * sw + Math.min(sw - 1, jx * ss)) * 4;
+        r += d[i0]; g += d[i0+1]; b += d[i0+2];
+        if (jx > 0        && comp[j - 1]  < 0 && lab[j - 1]  === tone) { comp[j - 1]  = id; stack[sp++] = j - 1; }
+        if (jx < gw - 1   && comp[j + 1]  < 0 && lab[j + 1]  === tone) { comp[j + 1]  = id; stack[sp++] = j + 1; }
+        if (jy > 0        && comp[j - gw] < 0 && lab[j - gw] === tone) { comp[j - gw] = id; stack[sp++] = j - gw; }
+        if (jy < gh - 1   && comp[j + gw] < 0 && lab[j + gw] === tone) { comp[j + gw] = id; stack[sp++] = j + gw; }
+      }
+      comps.push({ id, tone, area, cx: sx / area, cy: sy / area, r, g, b });
+    }
+    /* 3) seules les zones assez grandes deviennent des objets (max 6) */
+    const minA = Math.max(30, gw * gh * 0.01);
+    const objs = comps.filter(cp => cp.area >= minA).sort((a, b) => b.area - a.area).slice(0, 6);
+    objs.sort((a, b) => (a.cx - b.cx) || (a.cy - b.cy));
+    const slotOf = new Int16Array(comps.length).fill(-1);
+    objs.forEach((cp, q) => { slotOf[cp.id] = q; });
+    /* 4) rampe 2 tons par objet : sa couleur moyenne renforcée, puis un ton
+       tiré vers le blanc (lumières) et un vers le noir (ombres) — la teinte reste celle de l'objet */
+    let ramps = objs.map(cp => {
+      const base = [cp.r / cp.area, cp.g / cp.area, cp.b / cp.area];
+      const mid = (Math.max(...base) + Math.min(...base)) / 2;
+      const c = base.map(v => Math.max(0, Math.min(255, Math.round(mid + (v - mid) * gain))));
+      const L = Math.max(4, lumOf(c));
+      const tL = Math.min(0.75, Math.max(0, (218 - L) / (255 - L)));
+      const tD = Math.min(0.8, Math.max(0, 1 - 48 / L));
+      const light = c.map(v => Math.round(v + (255 - v) * tL));
+      const dark  = c.map(v => Math.round(v * (1 - tD)));
+      return [dark, light];
+    });
+    if (adSegPrev && adSegPrev.length === ramps.length)
+      ramps = ramps.map((rp, i) => rp.map((c, k) => c.map((v, t) => Math.round(adSegPrev[i][k][t] * 0.35 + v * 0.65))));
+    adSegPrev = ramps;
+    /* 5) map finale : numéro d'objet ou -1 (reste de l'image = palette globale) */
+    const map = new Int16Array(gw * gh);
+    for (let s = 0; s < lab.length; s++) map[s] = slotOf[comp[s]];
+    adSeg = { map, w: gw, ss, ramps };
+  }
   return cols;
 }
 
@@ -589,8 +664,11 @@ function process() {
   let pal = currentPalette();
   if (palSel.value === 'adaptive' && video.readyState >= 2) {
     adTick++;
-    if (!adCache || adTick % 2 === 1) adCache = adPalette(d, sw, sh);   /* analyse 1 image sur 2 */
+    /* analyse 1 image sur 2 ; adPalette met adCache ET adSeg (segmentation) à jour */
+    if (!adCache || adTick % 2 === 1) adCache = adPalette(d, sw, sh);
     pal = adCache;
+  } else {
+    adSeg = null;   /* autre palette : pas de segmentation par objet */
   }
   const ramp = pal.slice().sort((a, b) => lumOf(a) - lumOf(b));
   const n = Math.min(ramp.length, 8), m = n - 1;
@@ -618,7 +696,8 @@ function process() {
     for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
       const j = y * sw + x;
       const old = Math.min(1, Math.max(0, f[j]));
-      const mm = msk ? 1 : m;
+      const ob = adSeg ? adSeg.map[(y >> adSeg.ss) * adSeg.w + (x >> adSeg.ss)] : -1;
+      const mm = ob >= 0 ? 1 : (msk ? 1 : m);
       let k = Math.floor(old * mm);
       if (old * mm - k > 0.5 && k < mm) k++;
       const err = old - k / mm;
@@ -628,7 +707,7 @@ function process() {
                              f[j + sw]     += err * 5 / 16;
         if (x + 1 < sw)      f[j + sw + 1] += err * 1 / 16;
       }
-      paint(d, j, msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
+      paint(d, j, ob >= 0 ? adSeg.ramps[ob][k] : msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
     }
   } else if (mode === 'halftone') {
     buildSpotLUT();
@@ -641,21 +720,23 @@ function process() {
       const l = Math.pow((0.2126 * d[i0] + 0.7152 * d[i0+1] + 0.0722 * d[i0+2]) / 255, gam);
       const u = (x * cs + y * sn) * inv, v = (y * cs - x * sn) * inv;
       const fx = (u - Math.floor(u)) * 2 - 1, fy = (v - Math.floor(v)) * 2 - 1;
-      const mm = msk ? 1 : m;
+      const ob = adSeg ? adSeg.map[(y >> adSeg.ss) * adSeg.w + (x >> adSeg.ss)] : -1;
+      const mm = ob >= 0 ? 1 : (msk ? 1 : m);
       const base = l * mm;
       let k = Math.floor(base); if (k < 0) k = 0; else if (k > mm) k = mm;
       if (k < mm && spot(fx, fy) < spotSorted[(base - k) * 4095 | 0]) k++;
-      paint(d, j, msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
+      paint(d, j, ob >= 0 ? adSeg.ramps[ob][k] : msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
     }
   } else {
     for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
       const j = y * sw + x, i0 = j * 4;
-      const mm = msk ? 1 : m;
+      const ob = adSeg ? adSeg.map[(y >> adSeg.ss) * adSeg.w + (x >> adSeg.ss)] : -1;
+      const mm = ob >= 0 ? 1 : (msk ? 1 : m);
       const l = Math.pow((0.2126 * d[i0] + 0.7152 * d[i0+1] + 0.0722 * d[i0+2]) / 255, gam) * mm;
       let k = Math.floor(l); if (k < 0) k = 0;
       const frac = l - k;
       if (k < mm && (mode === 'none' ? frac > 0.5 : frac > bayerT(x, y))) k++;
-      paint(d, j, msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
+      paint(d, j, ob >= 0 ? adSeg.ramps[ob][k] : msk ? (msk[j] ? rampSub[k] : rampSky[k]) : ramp[k]);
     }
   }
   if (msk && zed.checked) {
@@ -897,7 +978,7 @@ document.getElementById('savePreset').addEventListener('click', () => {
     res: resSel.value, dither: dithSel.value,
     halftone: { lineature: lpiIn.value, angle: angIn.value, forme: shapeSel.value },
     palette: palSel.value, c1: c1.value, c2: c2.value, gamma: gamIn.value, boucle: looping,
-    adaptive: { tons: adTons.value, vif: adVif.value, esp: adEsp.value },
+    adaptive: { tons: adTons.value, vif: adVif.value, esp: adEsp.value, objets: adObj.checked },
     echelle: escSel.value, fps: fpsSel.value, vitesse: spdSel.value,
     zones: {
       on: zos.checked, sky: zSky.value, tol: tolIn.value,
@@ -931,6 +1012,7 @@ document.getElementById('presetFile').addEventListener('change', e => {
         if (d.adaptive.tons != null) { adTons.value = d.adaptive.tons; document.getElementById('adTonv').textContent = adTons.value; adPrev = null; }
         if (d.adaptive.vif != null) { adVif.value = d.adaptive.vif; document.getElementById('adVifv').textContent = adVif.value + ' %'; }
         if (d.adaptive.esp != null) { adEsp.value = d.adaptive.esp; document.getElementById('adEspv').textContent = adEsp.value + ' %'; adPrev = null; adCache = null; }
+        if (d.adaptive.objets != null) { adObj.checked = d.adaptive.objets; adSeg = null; adSegPrev = null; }
       }
       if (d.c1) c1.value = d.c1;
       if (d.c2) c2.value = d.c2;
