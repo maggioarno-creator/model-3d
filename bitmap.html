@@ -1054,7 +1054,7 @@ async function adFixAnalyze() {
 adAnaBtn.addEventListener('click', () => { adFix = null; adFixAnalyze(); });
 
 /* lissage temporel de l'image finale (Rendu posé) : bruite à 35 % d'image neuve */
-let adOutF = null;
+let adOutF = null, adLisseActif = false;
 function adLisseOut(d) {
   if (!adOutF || adOutF.length !== d.length) adOutF = Float32Array.from(d);
   const f = adOutF;
@@ -1125,6 +1125,7 @@ function process() {
   const d = img.data;
 
   let pal = currentPalette();
+  adLisseActif = false;   /* vrai seulement si le rendu stable (analyse faite) est utilisé */
   if (palSel.value === 'adaptive' && video.readyState >= 2) {
     const sig = adSig();
     /* analyse complète pas encore faite (ou réglages changés) → on la lance ;
@@ -1135,6 +1136,7 @@ function process() {
       const sm = adSmooth(d);                             /* image posée (lissée dans le temps) */
       adSeg = adObj.checked ? adSegFixed(sm, sw, sh) : null;
       for (let i = 0; i < d.length; i++) d[i] = sm[i];    /* le tramage travaille sur l'image lissée */
+      adLisseActif = true;
     } else {
       adTick++;
       if (!adCache || adTick % 2 === 1) adCache = adPalette(d, sw, sh);
@@ -1224,7 +1226,7 @@ function process() {
      retour au fond) se fait en 2–3 images au lieu d'un coup — plus aucun pop.
      Une scène statique converge vers elle-même (tramage net), un objet qui bouge
      ne laisse qu'un sillage de 2–3 images. */
-  if (adFix && adFix.sig === sig) adLisseOut(d);
+  if (adLisseActif) adLisseOut(d);
   bctx.putImageData(img, 0, 0);
   ctx.drawImage(buf, 0, 0);
 
