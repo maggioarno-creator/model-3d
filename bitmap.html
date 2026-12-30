@@ -144,8 +144,16 @@
       <option value="ambre">Ambre / noir</option>
       <option value="mono">Blanc / noir</option>
       <option value="gameboy">Game Boy (4 tons)</option>
+      <option value="adaptive">Intelligente (analyse auto de la vidéo)</option>
       <option value="custom">Personnalisée (2 couleurs)</option>
     </select>
+
+    <div id="adRow" class="hidden">
+      <label for="adTons">Nombre de tons <span class="val" id="adTonv">6</span></label>
+      <input type="range" id="adTons" min="2" max="8" step="1" value="6" />
+      <label for="adVif">Force des couleurs <span class="val" id="adVifv">45 %</span></label>
+      <input type="range" id="adVif" min="0" max="100" step="5" value="45" />
+    </div>
 
     <div id="customRow" class="hidden">
       <label for="c1">Couleur claire</label>
@@ -419,6 +427,7 @@ function updateDitherRow(){ halftoneRow.classList.toggle('hidden', dithSel.value
 dithSel.addEventListener('change', updateDitherRow);
 document.getElementById('pal').addEventListener('change', () => {
   document.getElementById('customRow').classList.toggle('hidden', palSel.value !== 'custom');
+  document.getElementById('adRow').classList.toggle('hidden', palSel.value !== 'adaptive');
 });
 document.getElementById('res').addEventListener('change', () => {
   document.getElementById('resv').textContent = resSel.value;
@@ -464,6 +473,78 @@ function hex2rgb(h) {
 function currentPalette() {
   if (palSel.value === 'custom') return [hex2rgb(c1.value), hex2rgb(c2.value)];
   return PALETTES[palSel.value].map(hex2rgb);
+}
+
+/* ---------- palette intelligente : analyse automatique des couleurs fortes ----------
+   Chaque image est échantillonnée puis découpée (median cut pondéré) : les pixels
+   saturés (éléments colorés forts) pèsent davantage, donc une planète rouge reste
+   rouge dans la transcription bitmap. Saturation renforcée (rendu agréable à l'œil)
+   et lissage entre les images pour éviter le clignotement de la palette. */
+const adTons = document.getElementById('adTons'), adVif = document.getElementById('adVif');
+let adPrev = null;
+adTons.addEventListener('input', () => {
+  document.getElementById('adTonv').textContent = adTons.value;
+  adPrev = null;
+});
+adVif.addEventListener('input', () => {
+  document.getElementById('adVifv').textContent = adVif.value + ' %';
+});
+function adPalette(d, sw, sh){
+  const K = parseInt(adTons.value, 10) || 6;
+  const vif = (parseFloat(adVif.value) || 45) / 100;
+  const total = sw * sh;
+  const step = Math.max(2, Math.round(Math.sqrt(total / 6000)));
+  const pts = [];
+  for (let y = 0; y < sh; y += step) for (let x = 0; x < sw; x += step) {
+    const i = (y * sw + x) * 4;
+    const r = d[i], g = d[i+1], b = d[i+2];
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    const chroma = mx > 0 ? (mx - mn) / mx : 0;
+    pts.push([r, g, b, 1 + 3 * vif * chroma]);
+  }
+  /* median cut : on coupe toujours la boîte de plus grande variance (pondérée) */
+  let boxes = [pts];
+  while (boxes.length < K) {
+    let bi = -1, best = -1, axis = 0;
+    boxes.forEach((bx, i) => {
+      if (bx.length < 2) return;
+      for (let a = 0; a < 3; a++) {
+        let s = 0, s2 = 0, tw = 0;
+        for (const p of bx) { s += p[a] * p[3]; s2 += p[a] * p[a] * p[3]; tw += p[3]; }
+        if (!tw) continue;
+        const va = s2 / tw - (s / tw) * (s / tw);
+        if (va > best) { best = va; bi = i; axis = a; }
+      }
+    });
+    if (bi < 0) break;
+    const bx = boxes[bi];
+    bx.sort((p, q) => p[axis] * p[3] - q[axis] * q[3]);
+    let tw = 0;
+    for (const p of bx) tw += p[3];
+    let acc = 0, cut = 1;
+    for (let q = 0; q < bx.length - 1; q++) { acc += bx[q][3]; if (acc >= tw / 2) { cut = q + 1; break; } }
+    boxes.splice(bi, 1, bx.slice(0, cut), bx.slice(cut));
+  }
+  /* couleur moyenne de chaque boîte, saturation renforcée autour du point médian */
+  const gain = 1 + 1.2 * vif;
+  let cols = boxes.filter(bx => bx.length).map(bx => {
+    let r = 0, g = 0, b = 0, tw = 0;
+    for (const p of bx) { r += p[0] * p[3]; g += p[1] * p[3]; b += p[2] * p[3]; tw += p[3]; }
+    const c = [r / tw, g / tw, b / tw];
+    const mid = (Math.max(...c) + Math.min(...c)) / 2;
+    return c.map(v => Math.max(0, Math.min(255, Math.round(mid + (v - mid) * gain))));
+  });
+  /* fusion des tons quasi identiques pour ne pas gaspiller d'emplacement */
+  const uniq = [];
+  for (const c of cols)
+    if (!uniq.some(u => Math.abs(u[0] - c[0]) + Math.abs(u[1] - c[1]) + Math.abs(u[2] - c[2]) < 24)) uniq.push(c);
+  cols = uniq.length ? uniq : cols;
+  cols.sort((a, b) => lumOf(a) - lumOf(b));
+  /* lissage temporel : la palette glisse au lieu de sauter entre deux images */
+  if (adPrev && adPrev.length === cols.length)
+    cols = cols.map((c, i) => c.map((v, k) => Math.round(adPrev[i][k] * 0.35 + v * 0.65)));
+  adPrev = cols;
+  return cols;
 }
 
 /* ---------- Bayer ---------- */
@@ -522,7 +603,8 @@ function process() {
   const img = bctx.getImageData(0, 0, sw, sh);
   const d = img.data;
 
-  const pal = currentPalette();
+  let pal = currentPalette();
+  if (palSel.value === 'adaptive' && video.readyState >= 2) pal = adPalette(d, sw, sh);
   const ramp = pal.slice().sort((a, b) => lumOf(a) - lumOf(b));
   const n = Math.min(ramp.length, 8), m = n - 1;
   const gam = parseFloat(gamIn.value);
@@ -966,6 +1048,7 @@ document.getElementById('savePreset').addEventListener('click', () => {
     res: resSel.value, dither: dithSel.value,
     halftone: { lineature: lpiIn.value, angle: angIn.value, forme: shapeSel.value },
     palette: palSel.value, c1: c1.value, c2: c2.value, gamma: gamIn.value, boucle: looping,
+    adaptive: { tons: adTons.value, vif: adVif.value },
     echelle: escSel.value, fps: fpsSel.value, vitesse: spdSel.value,
     zones: {
       on: zos.checked, sky: zSky.value, tol: tolIn.value,
@@ -999,6 +1082,10 @@ document.getElementById('presetFile').addEventListener('change', e => {
         if (d.halftone.forme) shapeSel.value = d.halftone.forme;
       }
       if (d.palette) { palSel.value = d.palette; palSel.dispatchEvent(new Event('change')); }
+      if (d.adaptive) {
+        if (d.adaptive.tons != null) { adTons.value = d.adaptive.tons; document.getElementById('adTonv').textContent = adTons.value; adPrev = null; }
+        if (d.adaptive.vif != null) { adVif.value = d.adaptive.vif; document.getElementById('adVifv').textContent = adVif.value + ' %'; }
+      }
       if (d.c1) c1.value = d.c1;
       if (d.c2) c2.value = d.c2;
       if (d.gamma) { gamIn.value = d.gamma; gamIn.dispatchEvent(new Event('input')); }
