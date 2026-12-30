@@ -751,33 +751,48 @@ function adSegLive(d, sw, sh, pts, vif, gain) {
    2) étiquettes à hystérésis + temporisation (adLabelStable) ;
    3) suivi des objets : une zone suivie CONSERVE sa rampe d'une image à l'autre,
       un changement de rampe doit se confirmer 4 images de suite. */
-let adFilt = null, adTrk = null, adOwn = null;
+/* lissage temporel de l'image (segmentation ET tramage) : le bruit vidéo ne
+   scintille plus, le rendu est posé. Première image = image elle-même. */
+let adFilt = null;
+function adSmooth(d) {
+  if (!adFilt || adFilt.length !== d.length) adFilt = Float32Array.from(d);
+  const df = adFilt;
+  for (let i = 0; i < d.length; i++) {
+    /* lissage ADAPTATIF : un petit écart = du bruit vidéo → lissé très fort
+       (plus rien ne scintille) ; un grand écart = du vrai mouvement → suivi
+       rapide (pas de traînée molle sur les objets qui se déplacent) */
+    const a = Math.abs(d[i] - df[i]) < 14 ? 0.22 : 0.65;
+    df[i] = df[i] * (1 - a) + d[i] * a;
+  }
+  const out = new Uint8ClampedArray(d.length);
+  for (let i = 0; i < d.length; i++) out[i] = df[i] + 0.5;
+  return out;
+}
+/* segmentation FIXE : centres et palettes issus de l'analyse complète.
+   Stabilité par 3 étages : image lissée, étiquettes à hystérésis + temporisation,
+   suivi des objets avec palette VERROUILLÉE puis FONDUE (aucun à-coup :
+   une rampe qui change glisse vers sa nouvelle cible en ~15 images). */
+let adTrk = null;
 function adSegFixed(d, sw, sh) {
   if (!adFix) return null;
   const { ss, gw, gh } = adGrid(sw, sh);
-  /* lissage temporel de l'image d'analyse (le bruit ne vibre plus ; le rendu reste brut).
-     Première image : on part de l'image elle-même (pas de démarrage assombri). */
-  if (!adFilt || adFilt.length !== d.length) adFilt = Float32Array.from(d);
-  const df = adFilt;
-  for (let i = 0; i < d.length; i++) df[i] = df[i] * 0.35 + d[i] * 0.65;
-  const lab = adLabelStable(df, sw, sh, gw, gh, ss, adFix.centers);
-  const { comp, comps } = adComps(lab, gw, gh, df, sw, ss, sh);
+  const lab = adLabelStable(d, sw, sh, gw, gh, ss, adFix.centers);
+  const { comp, comps } = adComps(lab, gw, gh, d, sw, ss, sh);
   const { merged } = adMergeComps(comps, comp, lab, gw, gh);
   const minA = Math.max(24, gw * gh * 0.006);
-  /* étiquette majoritaire de chaque zone (même petites : le suivi peut les secourir) */
   const zones = [];
   for (const cp of merged) {
+    if (cp.area < minA) continue;
     const cnt = new Int32Array(adFix.ramps.length);
     for (const j of cp.cells) cnt[lab[j]]++;
     let bi = 0;
     for (let q = 1; q < cnt.length; q++) if (cnt[q] > cnt[bi]) bi = q;
-    zones.push({ cp, dom: bi, ramp: -1, matched: false, trk: null });
+    zones.push({ cp, dom: bi, trk: null });
   }
-  /* suivi des objets : appariement position + taille, rampe VERROUILLÉE
-     (un changement de rampe doit se confirmer 4 images de suite) */
+  /* suivi des objets : appariement position + taille, rampe verrouillée
+     (un changement d'étiquette doit se confirmer 4 images de suite) */
   const key = gw + 'x' + gh + '/' + adFix.centers.length;
-  if (!adTrk || adTrk.key !== key) { adTrk = { key, list: [], nextUid: 1 }; adOwn = null; }
-  if (!adOwn || adOwn.length !== gw * gh) adOwn = new Int32Array(gw * gh);
+  if (!adTrk || adTrk.key !== key) adTrk = { key, list: [], nextUid: 1 };
   for (const t of adTrk.list) t.hit = false;
   const radMax = 0.12 * (gw + gh);
   const taken = new Set();
@@ -799,14 +814,15 @@ function adSegFixed(d, sw, sh) {
         if (++t.pendCnt >= 4) { t.ramp = z.dom; t.pend = -1; t.pendCnt = 0; }
       } else { t.pend = z.dom; t.pendCnt = 1; }
       t.x = z.cp.cx; t.y = z.cp.cy; t.area = z.cp.area; t.seen = 0;
-      z.ramp = t.ramp; z.matched = true; z.trk = t;
+      z.trk = t;
     }
   }
-  /* nouvelles zones assez grandes → nouveaux objets suivis */
+  /* nouvelles zones assez grandes → nouveaux objets suivis (rampe de départ = cible) */
   for (const z of zones) {
-    if (z.matched || z.cp.area < minA) continue;
-    z.ramp = z.dom; z.matched = true;
-    const t = { x: z.cp.cx, y: z.cp.cy, area: z.cp.area, ramp: z.ramp, pend: -1, pendCnt: 0, seen: 0, hit: true, uid: adTrk.nextUid++ };
+    if (z.trk) continue;
+    const t = { x: z.cp.cx, y: z.cp.cy, area: z.cp.area, ramp: z.dom, pend: -1, pendCnt: 0,
+                seen: 0, hit: true, uid: adTrk.nextUid++,
+                cur: adFix.ramps[z.dom].map(c => c.slice()) };
     adTrk.list.push(t);
     z.trk = t;
   }
@@ -816,29 +832,45 @@ function adSegFixed(d, sw, sh) {
     t.seen = (t.seen || 0) + 1;
     return t.seen <= 3;
   });
-  adTrk.list.sort((a, b) => b.area - a.area);
+  /* tri STABLE par identité : l'objet n°i garde son emplacement de rampe d'une
+     image à l'autre (les nouveaux objets arrivent en fin de liste) */
+  adTrk.list.sort((a, b) => (b.hit - a.hit) || (a.uid - b.uid));
   if (adTrk.list.length > 8) adTrk.list.length = 8;
-  /* peinture des zones. Grâce de possession : une cellule qui appartenait à un
-     autre objet suivi encore vivant garde SA rampe (une planète momentanément
-     fondue dans le fond ne bascule pas instantanément vers la rampe du fond). */
-  const byUid = new Map(adTrk.list.map(t => [t.uid, t]));
+  /* fondu de rampe : la rampe courante de chaque objet présent glisse vers sa cible */
+  const ramps = [];
+  const slotOf = new Map();
+  let sl = 0;
+  for (const t of adTrk.list) {
+    if (!t.hit) continue;
+    const tgt = adFix.ramps[t.ramp];
+    if (tgt.length !== t.cur.length) {
+      /* changement de nombre de tons : on part d'un mélange avec l'ancienne rampe
+         (jamais de saut instantané) */
+      const old = t.cur;
+      t.cur = tgt.map((c, k) => {
+        const o = old.length ? old[Math.min(old.length - 1, Math.round(k * (old.length - 1) / Math.max(1, tgt.length - 1)))] : null;
+        return o ? c.map((v, q) => Math.round((o[q] + v) / 2)) : c.slice();
+      });
+    }
+    else for (let k = 0; k < tgt.length; k++)
+      for (let c = 0; c < 3; c++) {
+        /* glissement borné : au plus 10 niveaux par canal et par image —
+         aucune couleur ne peut sauter brutalement, même si la cible change */
+        const diff = tgt[k][c] - t.cur[k][c];
+        t.cur[k][c] += Math.max(-10, Math.min(10, diff * 0.18));
+      }
+    slotOf.set(t.uid, sl);
+    ramps.push(t.cur.map(c => [Math.round(c[0]), Math.round(c[1]), Math.round(c[2])]));
+    sl++;
+  }
   const map = new Int16Array(gw * gh).fill(-1);
   for (const z of zones) {
-    if (!z.matched) continue;
-    for (const j of z.cp.cells) {
-      const o = adOwn[j];
-      if (o && o !== z.trk.uid) {
-        const O = byUid.get(o);
-        /* grâce uniquement si l'ancien propriétaire est en cours de disparition
-           (non revu cette image) : une planète momentanément fondue dans le fond
-           garde sa rampe, mais une zone revenue peut reconquérir ses cellules */
-        if (O && !O.hit) { map[j] = O.ramp; continue; }
-      }
-      map[j] = z.ramp;
-      adOwn[j] = z.trk.uid;
-    }
+    if (!z.trk) continue;
+    const s = slotOf.get(z.trk.uid);
+    for (const j of z.cp.cells) map[j] = s;
   }
-  return { map, w: gw, ss, ramps: adFix.ramps };
+  const uids = adTrk.list.map(t => (t.hit ? t.uid : -1));
+  return { map, w: gw, ss, ramps, uids };
 }
 
 /* palette intelligente : version DIRECTE (une image) */
@@ -914,12 +946,15 @@ async function adFixAnalyze() {
       if (mx > 45 && (mx - mn) / mx > 0.35) sat.push(p);
     }
     if (sat.length > 30) {
-      for (const bx of mcBoxes(sat, 5)) {
+      for (const bx of mcBoxes(sat, 8)) {
         if (!bx.length) continue;
         let r = 0, g = 0, b = 0, tw = 0;
         for (const p of bx) { r += p[0] * p[3]; g += p[1] * p[3]; b += p[2] * p[3]; tw += p[3]; }
         const c = [r / tw, g / tw, b / tw];
-        if (centers.every(u => d3c(u, c) >= 60)) centers.push(c);
+        /* seuil abaissé : deux teintes saturées voisines mais distinctes (rouge /
+           jaune) doivent avoir chacune leur centre, sinon une seule rampe « marron »
+           mixte est partagée par les deux planètes */
+        if (centers.every(u => d3c(u, c) >= 40)) centers.push(c);
       }
     }
     /* rampes figées : chaque centre reçoit les points de la vidéo les plus proches
@@ -957,7 +992,7 @@ async function adFixAnalyze() {
     });
     adFix = { sig, cols, centers, ramps };
     adLabKey = '';   /* les centres ont changé : on repart d'une segmentation neuve */
-    adFilt = null; adTrk = null; adOwn = null;   /* lissage et suivi repartent de zéro */
+    adFilt = null; adTrk = null;   /* lissage et suivi repartent de zéro */
     adCache = null;
     if (!hudErr) showStatus('✅ Analyse terminée — rendu stable');
   } catch (e) {
@@ -1035,7 +1070,9 @@ function process() {
     if ((!adFix || adFix.sig !== sig) && !adAnalyzing) adFixAnalyze();
     if (adFix && adFix.sig === sig) {
       pal = adFix.cols;                                   /* palettes fixes calculées une fois */
-      adSeg = adObj.checked ? adSegFixed(d, sw, sh) : null;
+      const sm = adSmooth(d);                             /* image posée (lissée dans le temps) */
+      adSeg = adObj.checked ? adSegFixed(sm, sw, sh) : null;
+      for (let i = 0; i < d.length; i++) d[i] = sm[i];    /* le tramage travaille sur l'image lissée */
     } else {
       adTick++;
       if (!adCache || adTick % 2 === 1) adCache = adPalette(d, sw, sh);
