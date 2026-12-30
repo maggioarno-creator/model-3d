@@ -164,6 +164,7 @@
       <label for="adEsp">Espacement des tons (contraste) <span class="val" id="adEspv">30 %</span></label>
       <input type="range" id="adEsp" min="0" max="100" step="5" value="30" />
       <label class="chk" for="adObj"><input type="checkbox" id="adObj" checked /> Une palette par objet (chaque planète garde sa couleur)</label>
+      <button id="adAna" class="ghost" style="margin-top:8px">🔍 Analyser la vidéo (rendu stable)</button>
     </div>
 
     <div id="customRow" class="hidden">
@@ -434,6 +435,7 @@ function currentPalette() {
 const adTons = document.getElementById('adTons'), adVif = document.getElementById('adVif');
 const adEsp = document.getElementById('adEsp');
 const adObj = document.getElementById('adObj');
+const adAnaBtn = document.getElementById('adAna');
 let adPrev = null, adCache = null, adTick = 0;
 let adSeg = null, adSegPrev = null;   /* segmentation spatiale : map + rampe 2 tons par objet */
 adTons.addEventListener('input', () => {
@@ -449,9 +451,8 @@ adEsp.addEventListener('input', () => {
   adPrev = null; adCache = null;
 });
 adObj.addEventListener('change', () => { adSeg = null; adSegPrev = null; });
-function adPalette(d, sw, sh){
-  const K = parseInt(adTons.value, 10) || 6;
-  const vif = (parseFloat(adVif.value) || 45) / 100;
+/* ---------- outils d'analyse partagés (direct + analyse complète) ---------- */
+function adSamplePts(d, sw, sh, vif) {
   const total = sw * sh;
   const step = Math.max(2, Math.round(Math.sqrt(total / 6000)));
   const pts = [];
@@ -463,9 +464,12 @@ function adPalette(d, sw, sh){
     pts.push([r, g, b, 1 + 3 * vif * chroma]);
   }
   if (!pts.length) pts.push([32, 28, 44, 1]);   /* image vide : ton de secours */
-  /* median cut : on coupe toujours la boîte de plus grande variance (pondérée) */
-  let boxes = [pts];
-  while (boxes.length < K) {
+  return pts;
+}
+/* median cut pondéré : découpe jusqu'à nT boîtes (coupe la plus grande variance) */
+function mcBoxes(points, nT) {
+  const boxes = [points];
+  while (boxes.length < nT) {
     let bi = -1, best = -1, axis = 0;
     boxes.forEach((bx, i) => {
       if (bx.length < 2) return;
@@ -486,8 +490,31 @@ function adPalette(d, sw, sh){
     for (let q = 0; q < bx.length - 1; q++) { acc += bx[q][3]; if (acc >= tw / 2) { cut = q + 1; break; } }
     boxes.splice(bi, 1, bx.slice(0, cut), bx.slice(cut));
   }
-  /* couleur moyenne de chaque boîte (+ poids = importance), saturation renforcée */
+  return boxes;
+}
+/* tons d'un ensemble de points : moyenne de chaque boîte + gain, triés, contraste étiré */
+function mcTones(arr, nT, gain) {
+  const tones = mcBoxes(arr, nT).filter(b => b.length).map(b => {
+    let r = 0, g = 0, b2 = 0, tw = 0;
+    for (const p of b) { r += p[0] * p[3]; g += p[1] * p[3]; b2 += p[2] * p[3]; tw += p[3]; }
+    const c = [r / tw, g / tw, b2 / tw];
+    const mid = (Math.max(...c) + Math.min(...c)) / 2;
+    return c.map(v => Math.max(0, Math.min(255, Math.round(mid + (v - mid) * gain))));
+  });
+  tones.sort((a, b) => lumOf(a) - lumOf(b));
+  if (tones.length >= 2) {   /* léger étirement aux deux bouts pour que le tramage se voie */
+    tones[0] = tones[0].map(v => Math.round(v * 0.82));
+    const hi = tones[tones.length - 1];
+    tones[tones.length - 1] = hi.map(v => Math.round(v + (255 - v) * 0.22));
+  }
+  return tones;
+}
+/* palette globale depuis un nuage de points (avec extrêmes garantis + espacement) */
+function paletteFromPts(pts, noSmooth) {
+  const K = parseInt(adTons.value, 10) || 6;
+  const vif = (parseFloat(adVif.value) || 45) / 100;
   const gain = 1 + 1.2 * vif;
+  const boxes = mcBoxes(pts, K);
   const cands = boxes.filter(bx => bx.length).map(bx => {
     let r = 0, g = 0, b = 0, tw = 0;
     for (const p of bx) { r += p[0] * p[3]; g += p[1] * p[3]; b += p[2] * p[3]; tw += p[3]; }
@@ -495,25 +522,19 @@ function adPalette(d, sw, sh){
     const mid = (Math.max(...c) + Math.min(...c)) / 2;
     return { c: c.map(v => Math.max(0, Math.min(255, Math.round(mid + (v - mid) * gain)))), w: tw };
   });
-  /* espacement minimal des tons (contraste) : on garde toujours le plus sombre et le
-     plus clair, puis les tons les plus représentés à condition d'être assez loin des autres */
-  /* extrêmes garantis : les 3 % de points les plus sombres et les 3 % les plus clairs
-     de l'image entrent toujours dans la palette, même s'ils sont peu nombreux
-     (sinon une petite zone claire peut disparaître au découpage) */
+  /* extrêmes garantis : les points les plus sombres et les plus clairs entrent toujours */
   if (pts.length > 20) {
     const byLum = pts.slice().sort((p, q) => lumOf(p) - lumOf(q));
     const nE = Math.max(2, Math.round(pts.length * 0.015));
     const ext = (arr) => {
       let r = 0, g = 0, b = 0, tw = 0;
-      for (const p of arr) { r += p[0]; g += p[1]; b += p[2]; tw++; }   /* moyenne simple : pas de pondération chromatique ici */
+      for (const p of arr) { r += p[0]; g += p[1]; b += p[2]; tw++; }
       return { c: [Math.round(r/tw), Math.round(g/tw), Math.round(b/tw)], w: Infinity };
     };
     cands.push(ext(byLum.slice(0, nE)), ext(byLum.slice(-nE)));
   }
   const d3 = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
   const minD = 24 + (parseFloat(adEsp.value) || 0) / 100 * 440;
-  /* dédoublonnage d'abord : les tons quasi identiques (souvent des sombres
-     redondants) ne doivent pas gaspiller des emplacements au picking */
   const uniq0 = [];
   for (const cd of cands.slice().sort((a, b) => (b.w - a.w) || (lumOf(b.c) - lumOf(a.c))))
     if (!uniq0.some(u => d3(u.c, cd.c) < 24)) uniq0.push(cd);
@@ -528,209 +549,257 @@ function adPalette(d, sw, sh){
   }
   let cols = picked.map(p => p.c);
   cols.sort((a, b) => lumOf(a) - lumOf(b));
-  /* lissage temporel : la palette glisse au lieu de sauter entre deux images */
-  if (adPrev && adPrev.length === cols.length)
+  if (!noSmooth && adPrev && adPrev.length === cols.length)
     cols = cols.map((c, i) => c.map((v, k) => Math.round(adPrev[i][k] * 0.35 + v * 0.65)));
-  adPrev = cols;
+  if (!noSmooth) adPrev = cols;
+  return cols;
+}
 
-  /* ---- segmentation spatiale INDÉPENDANTE de la palette globale : on découpe
-     l'image en zones de couleur (planètes, ciel…), et chaque grande zone reçoit
-     SA propre mini-palette de 4 tons calculée sur SES propres pixels ---- */
-  adSeg = null;
-  if (adObj.checked) {
-    const ss = (() => { let s = 1; while (s * 320 < sw && s < 16) s *= 2; return s; })();   /* puissance de 2 : décalage >> possible */
-    const gw = Math.ceil(sw / ss), gh = Math.ceil(sh / ss);
-    /* 0) clusters couleur indépendants : median cut élargi (plus de centres que la palette finale,
-          sans le tri par contraste — une planète doit avoir son centre même si la palette globale l'a raté) */
-    const NC = Math.min(10, K + 4);
-    let cboxes = [pts];
-    while (cboxes.length < NC) {
-      let bi = -1, best = -1, axis = 0;
-      cboxes.forEach((bx, i) => {
-        if (bx.length < 2) return;
-        for (let a = 0; a < 3; a++) {
-          let s = 0, s2 = 0, tw = 0;
-          for (const p of bx) { s += p[a] * p[3]; s2 += p[a] * p[a] * p[3]; tw += p[3]; }
-          if (!tw) continue;
-          const va = s2 / tw - (s / tw) * (s / tw);
-          if (va > best) { best = va; bi = i; axis = a; }
-        }
-      });
-      if (bi < 0) break;
-      const bx = cboxes[bi];
-      bx.sort((p, q) => p[axis] * p[3] - q[axis] * q[3]);
-      let tw = 0;
-      for (const p of bx) tw += p[3];
-      let acc = 0, cut = 1;
-      for (let q = 0; q < bx.length - 1; q++) { acc += bx[q][3]; if (acc >= tw / 2) { cut = q + 1; break; } }
-      cboxes.splice(bi, 1, bx.slice(0, cut), bx.slice(cut));
+/* ---------- segmentation spatiale (zones de couleur → mini-palettes) ---------- */
+function adGrid(sw, sh) {
+  /* ss = DÉCALAGE de bits : cellules de (1 << ss) pixels, donc x >> ss donne bien
+     l'indice de cellule. (Avant : ss était la taille de cellule mais lu comme un
+     décalage → carte lue décalée d'un facteur 2, d'où les taches de couleur mal
+     superposées sur les planètes.) */
+  const ss = (() => { let b = 0; while ((1 << b) * 320 < sw && b < 4) b++; return b; })();
+  const cs = 1 << ss;
+  return { ss, gw: Math.ceil(sw / cs), gh: Math.ceil(sh / cs) };
+}
+function adLabel(d, sw, sh, gw, gh, ss, centers) {
+  const cs = 1 << ss;
+  const lab = new Int16Array(gw * gh);
+  for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
+    const x = Math.min(sw - 1, gx * cs + (cs >> 1)), y = Math.min(sh - 1, gy * cs + (cs >> 1));
+    const i0 = (y * sw + x) * 4;
+    const r = d[i0], g = d[i0+1], b = d[i0+2];
+    let bi = 0, bd = 1e9;
+    for (let q = 0; q < centers.length; q++) {
+      const c = centers[q];
+      const dd = Math.abs(r - c[0]) + Math.abs(g - c[1]) + Math.abs(b - c[2]);
+      if (dd < bd) { bd = dd; bi = q; }
     }
+    lab[gy * gw + gx] = bi;
+  }
+  return lab;
+}
+function adComps(lab, gw, gh, d, sw, ss, sh) {
+  const comp = new Int16Array(gw * gh).fill(-1);
+  const stack = new Int32Array(gw * gh);
+  const comps = [];
+  for (let s = 0; s < lab.length; s++) {
+    if (comp[s] >= 0) continue;
+    const id = comps.length, tone = lab[s];
+    let sp = 0, area = 0, sx = 0, sy = 0, r = 0, g = 0, b = 0;
+    const cells = [];
+    stack[sp++] = s; comp[s] = id;
+    while (sp) {
+      const j = stack[--sp]; area++;
+      const jx = j % gw, jy = (j / gw) | 0;
+      sx += jx; sy += jy;
+      cells.push(j);
+      const i0 = (Math.min(sh - 1, jy << ss) * sw + Math.min(sw - 1, jx << ss)) * 4;
+      r += d[i0]; g += d[i0+1]; b += d[i0+2];
+      if (jx > 0        && comp[j - 1]  < 0 && lab[j - 1]  === tone) { comp[j - 1]  = id; stack[sp++] = j - 1; }
+      if (jx < gw - 1   && comp[j + 1]  < 0 && lab[j + 1]  === tone) { comp[j + 1]  = id; stack[sp++] = j + 1; }
+      if (jy > 0        && comp[j - gw] < 0 && lab[j - gw] === tone) { comp[j - gw] = id; stack[sp++] = j - gw; }
+      if (jy < gh - 1   && comp[j + gw] < 0 && lab[j + gw] === tone) { comp[j + gw] = id; stack[sp++] = j + gw; }
+    }
+    comps.push({ id, tone, area, cx: sx / area, cy: sy / area, r, g, b, cells });
+  }
+  return { comp, comps };
+}
+/* fusion des composantes adjacentes de même teinte (une planète ombrée est coupée
+   en côté sombre / côté clair par les centres — on recolle ; la teinte (r,g,b)/Y
+   est invariante par un ombrage multiplicatif). Retourne { merged, rootOf } */
+function adMergeComps(comps, comp, lab, gw, gh) {
+  const hueDist = (a, b) => {
+    const Ya = Math.max(8, lumOf(a)), Yb = Math.max(8, lumOf(b));
+    return Math.abs(a[0]/Ya - b[0]/Yb) + Math.abs(a[1]/Ya - b[1]/Yb) + Math.abs(a[2]/Ya - b[2]/Yb);
+  };
+  const uf = new Int16Array(comps.length);
+  for (let i = 0; i < uf.length; i++) uf[i] = i;
+  const find = (x) => { while (uf[x] !== x) { uf[x] = uf[uf[x]]; x = uf[x]; } return x; };
+  const sumR = comps.map(cp => cp.r), sumG = comps.map(cp => cp.g), sumB = comps.map(cp => cp.b), sumA = comps.map(cp => cp.area);
+  const pairs = [];
+  for (let j = 0; j < lab.length; j++) {
+    const jx = j % gw;
+    if (jx < gw - 1 && comp[j] !== comp[j + 1]) pairs.push([comp[j], comp[j + 1]]);
+    if (j + gw < lab.length && comp[j] !== comp[j + gw]) pairs.push([comp[j], comp[j + gw]]);
+  }
+  for (let pass = 0; pass < 4; pass++) {
+    let did = false;
+    for (const [a, b] of pairs) {
+      const ra = find(a), rb = find(b);
+      if (ra === rb) continue;
+      const ma = [sumR[ra] / sumA[ra], sumG[ra] / sumA[ra], sumB[ra] / sumA[ra]];
+      const mb = [sumR[rb] / sumA[rb], sumG[rb] / sumA[rb], sumB[rb] / sumA[rb]];
+      if (hueDist(ma, mb) < 0.3) {
+        uf[rb] = ra;
+        sumR[ra] += sumR[rb]; sumG[ra] += sumG[rb]; sumB[ra] += sumB[rb]; sumA[ra] += sumA[rb];
+        did = true;
+      }
+    }
+    if (!did) break;
+  }
+  const groups = new Map();
+  for (const cp of comps) {
+    const root = find(cp.id);
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root).push(cp);
+  }
+  const merged = [];
+  for (const [root, list] of groups) {
+    if (list.length === 1) { merged.push(list[0]); continue; }
+    const cells = [];
+    let r = 0, g = 0, b = 0, area = 0, sx = 0, sy = 0;
+    for (const cp of list) {
+      for (const j of cp.cells) cells.push(j);
+      r += cp.r; g += cp.g; b += cp.b; area += cp.area;
+      sx += cp.cx * cp.area; sy += cp.cy * cp.area;
+    }
+    merged.push({ id: root, area, cx: sx / area, cy: sy / area, r, g, b, cells });
+  }
+  const rootOf = new Int16Array(comps.length);
+  for (let i = 0; i < comps.length; i++) rootOf[i] = find(comps[i].id);
+  return { merged, rootOf };
+}
+/* segmentation DIRECTE (provisoire) : centres recalculés à chaque analyse d'image,
+   mini-palettes recalculées — utilisée en attendant la fin de l'analyse complète */
+function adSegLive(d, sw, sh, pts, vif, gain) {
+  const { ss, gw, gh } = adGrid(sw, sh);
+  const NC = Math.min(10, (parseInt(adTons.value, 10) || 6) + 4);
+  const centers = mcBoxes(pts, NC).filter(bx => bx.length).map(bx => {
+    let r = 0, g = 0, b = 0, tw = 0;
+    for (const p of bx) { r += p[0] * p[3]; g += p[1] * p[3]; b += p[2] * p[3]; tw += p[3]; }
+    return [r / tw, g / tw, b / tw];
+  });
+  const lab = adLabel(d, sw, sh, gw, gh, ss, centers);
+  const { comp, comps } = adComps(lab, gw, gh, d, sw, ss, sh);
+  const { merged, rootOf } = adMergeComps(comps, comp, lab, gw, gh);
+  const minA = Math.max(30, gw * gh * 0.01);
+  const objs = merged.filter(cp => cp.area >= minA).sort((a, b) => b.area - a.area).slice(0, 8);
+  objs.sort((a, b) => (a.cx - b.cx) || (a.cy - b.cy));
+  const slotOf = new Int16Array(comps.length).fill(-1);
+  objs.forEach((cp, q) => { slotOf[cp.id] = q; });
+  let ramps = objs.map(cp => {
+    const pix = [];
+    for (const j of cp.cells) {
+      const jx = j % gw, jy = (j / gw) | 0;
+      for (let py = jy << ss; py < Math.min(sh, (jy + 1) << ss); py++)
+        for (let px = jx << ss; px < Math.min(sw, (jx + 1) << ss); px++) {
+          const i0 = (py * sw + px) * 4;
+          const r = d[i0], g = d[i0+1], b = d[i0+2];
+          const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+          const chroma = mx > 0 ? (mx - mn) / mx : 0;
+          pix.push([r, g, b, 1 + 3 * vif * chroma]);
+        }
+    }
+    const t = mcTones(pix, 4, gain);
+    return t.length ? t : [[0, 0, 0], [255, 255, 255]];
+  });
+  if (adSegPrev && adSegPrev.length === ramps.length && adSegPrev[0].length === ramps[0].length)
+    ramps = ramps.map((rp, i) => rp.map((c, k) => c.map((v, t) => Math.round(adSegPrev[i][k][t] * 0.35 + v * 0.65))));
+  adSegPrev = ramps;
+  const map = new Int16Array(gw * gh);
+  for (let s = 0; s < lab.length; s++) map[s] = slotOf[rootOf[comp[s]]];
+  adSeg = { map, w: gw, ss, ramps };
+}
+/* segmentation FIXE : centres et palettes issus de l'analyse complète — rapide et stable */
+function adSegFixed(d, sw, sh) {
+  if (!adFix) return null;
+  const { ss, gw, gh } = adGrid(sw, sh);
+  const lab = adLabel(d, sw, sh, gw, gh, ss, adFix.centers);
+  const { comp, comps } = adComps(lab, gw, gh, d, sw, ss, sh);
+  const { merged } = adMergeComps(comps, comp, lab, gw, gh);
+  const minA = Math.max(30, gw * gh * 0.01);
+  const map = new Int16Array(gw * gh).fill(-1);
+  for (const cp of merged) {
+    if (cp.area < minA) continue;
+    /* étiquette majoritaire de la zone → rampe fixe de ce centre */
+    const cnt = new Int32Array(adFix.ramps.length);
+    for (const j of cp.cells) cnt[lab[j]]++;
+    let bi = 0;
+    for (let q = 1; q < cnt.length; q++) if (cnt[q] > cnt[bi]) bi = q;
+    for (const j of cp.cells) map[j] = bi;
+  }
+  return { map, w: gw, ss, ramps: adFix.ramps };
+}
+
+/* palette intelligente : version DIRECTE (une image) */
+function adPalette(d, sw, sh) {
+  const vif = (parseFloat(adVif.value) || 45) / 100;
+  const gain = 1 + 1.2 * vif;
+  const pts = adSamplePts(d, sw, sh, vif);
+  const cols = paletteFromPts(pts);
+  adSeg = null;
+  if (adObj.checked) adSegLive(d, sw, sh, pts, vif, gain);
+  return cols;
+}
+
+/* ---------- analyse complète : on parcourt la vidéo UNE FOIS, palettes fixes ---------- */
+let adFix = null, adAnalyzing = false;
+const anCv = document.createElement('canvas');
+const anctx = anCv.getContext('2d', { willReadFrequently: true });
+function adSig() {
+  return [video.currentSrc || '', adTons.value, adVif.value, adEsp.value, adObj.checked].join('|');
+}
+function seekTo(t) {
+  return new Promise(res => {
+    const done = () => { video.removeEventListener('seeked', done); clearTimeout(to); res(); };
+    const to = setTimeout(done, 1500);
+    video.addEventListener('seeked', done);
+    video.currentTime = t;
+  });
+}
+async function adFixAnalyze() {
+  if (adAnalyzing || !video.videoWidth || palSel.value !== 'adaptive') return;
+  adAnalyzing = true;
+  adAnaBtn.disabled = true;
+  const sig = adSig();
+  const wasPlaying = !video.paused && !video.ended;
+  const tBack = video.currentTime;
+  video.pause();
+  try {
+    const anW = 320, anH = Math.max(2, Math.round(anW * video.videoHeight / video.videoWidth));
+    if (anCv.width !== anW || anCv.height !== anH) { anCv.width = anW; anCv.height = anH; }
+    const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const N = dur > 0 ? 72 : 24;
+    let cloud = [];
+    for (let i = 0; i < N; i++) {
+      const t = dur > 0 ? Math.min(dur - 0.05, i * dur / N + dur / N / 2) : video.currentTime + i * 0.25;
+      await seekTo(t);
+      anctx.drawImage(video, 0, 0, anW, anH);
+      const vif = (parseFloat(adVif.value) || 45) / 100;
+      const pts = adSamplePts(anctx.getImageData(0, 0, anW, anH).data, anW, anH, vif);
+      const keep = cloud.length < 60000 ? 1 : 6;
+      for (let q = 0; q < pts.length; q += keep) cloud.push(pts[q]);
+      if (!hudErr) hudSet('🔍 Analyse de la vidéo… ' + Math.round((i + 1) / N * 100) + ' %', (i + 1) / N * 100, 'var(--violet)');
+      await new Promise(r => setTimeout(r, 0));   /* laisse l'UI respirer */
+    }
+    while (cloud.length > 80000) cloud = cloud.filter((_, i) => i % 2 === 0);
+    const gain = 1 + 1.2 * ((parseFloat(adVif.value) || 45) / 100);
+    const cols = paletteFromPts(cloud, true);   /* nuage de toute la vidéo, sans lissage */
+    const NC = Math.min(10, (parseInt(adTons.value, 10) || 6) + 4);
+    const cboxes = mcBoxes(cloud, NC);
     const centers = cboxes.filter(bx => bx.length).map(bx => {
       let r = 0, g = 0, b = 0, tw = 0;
       for (const p of bx) { r += p[0] * p[3]; g += p[1] * p[3]; b += p[2] * p[3]; tw += p[3]; }
       return [r / tw, g / tw, b / tw];
     });
-    /* 1) chaque cellule → centre de couleur le plus proche */
-    const lab = new Int16Array(gw * gh);
-    for (let gy = 0; gy < gh; gy++) for (let gx = 0; gx < gw; gx++) {
-      const x = Math.min(sw - 1, gx * ss + (ss >> 1)), y = Math.min(sh - 1, gy * ss + (ss >> 1));
-      const i0 = (y * sw + x) * 4;
-      const r = d[i0], g = d[i0+1], b = d[i0+2];
-      let bi = 0, bd = 1e9;
-      for (let q = 0; q < centers.length; q++) {
-        const c = centers[q];
-        const dd = Math.abs(r - c[0]) + Math.abs(g - c[1]) + Math.abs(b - c[2]);
-        if (dd < bd) { bd = dd; bi = q; }
-      }
-      lab[gy * gw + gx] = bi;
-    }
-    /* 2) composantes connexes (4-connexité) par centre, avec la liste des cellules */
-    const comp = new Int16Array(gw * gh).fill(-1);
-    const stack = new Int32Array(gw * gh);
-    const comps = [];
-    for (let s = 0; s < lab.length; s++) {
-      if (comp[s] >= 0) continue;
-      const id = comps.length, tone = lab[s];
-      let sp = 0, area = 0, sx = 0, sy = 0, r = 0, g = 0, b = 0;
-      const cells = [];
-      stack[sp++] = s; comp[s] = id;
-      while (sp) {
-        const j = stack[--sp]; area++;
-        const jx = j % gw, jy = (j / gw) | 0;
-        sx += jx; sy += jy;
-        cells.push(j);
-        const i0 = (Math.min(sh - 1, jy * ss) * sw + Math.min(sw - 1, jx * ss)) * 4;
-        r += d[i0]; g += d[i0+1]; b += d[i0+2];
-        if (jx > 0        && comp[j - 1]  < 0 && lab[j - 1]  === tone) { comp[j - 1]  = id; stack[sp++] = j - 1; }
-        if (jx < gw - 1   && comp[j + 1]  < 0 && lab[j + 1]  === tone) { comp[j + 1]  = id; stack[sp++] = j + 1; }
-        if (jy > 0        && comp[j - gw] < 0 && lab[j - gw] === tone) { comp[j - gw] = id; stack[sp++] = j - gw; }
-        if (jy < gh - 1   && comp[j + gw] < 0 && lab[j + gw] === tone) { comp[j + gw] = id; stack[sp++] = j + gw; }
-      }
-      comps.push({ id, tone, area, cx: sx / area, cy: sy / area, r, g, b, cells });
-    }
-    /* 2b) fusion des composantes adjacentes de MÊME TEINTE : une planète ombrée est
-       coupée en côté sombre / côté clair par les centres de couleur — on recolle.
-       La teinte (r,Y g,Y b,Y) est invariant par un ombrage multiplicatif. */
-    const hueDist = (a, b) => {
-      const Ya = Math.max(8, lumOf(a)), Yb = Math.max(8, lumOf(b));
-      return Math.abs(a[0]/Ya - b[0]/Yb) + Math.abs(a[1]/Ya - b[1]/Yb) + Math.abs(a[2]/Ya - b[2]/Yb);
-    };
-    const uf = new Int16Array(comps.length);
-    for (let i = 0; i < uf.length; i++) uf[i] = i;
-    const find = (x) => { while (uf[x] !== x) { uf[x] = uf[uf[x]]; x = uf[x]; } return x; };
-    const sumR = comps.map(cp => cp.r), sumG = comps.map(cp => cp.g), sumB = comps.map(cp => cp.b), sumA = comps.map(cp => cp.area);
-    const pairs = [];
-    for (let j = 0; j < lab.length; j++) {
-      const jx = j % gw;
-      if (jx < gw - 1 && comp[j] !== comp[j + 1]) pairs.push([comp[j], comp[j + 1]]);
-      if (j + gw < lab.length && comp[j] !== comp[j + gw]) pairs.push([comp[j], comp[j + gw]]);
-    }
-    for (let pass = 0; pass < 4; pass++) {
-      let did = false;
-      for (const [a, b] of pairs) {
-        const ra = find(a), rb = find(b);
-        if (ra === rb) continue;
-        const ma = [sumR[ra] / sumA[ra], sumG[ra] / sumA[ra], sumB[ra] / sumA[ra]];
-        const mb = [sumR[rb] / sumA[rb], sumG[rb] / sumA[rb], sumB[rb] / sumA[rb]];
-        if (hueDist(ma, mb) < 0.3) {
-          uf[rb] = ra;
-          sumR[ra] += sumR[rb]; sumG[ra] += sumG[rb]; sumB[ra] += sumB[rb]; sumA[ra] += sumA[rb];
-          did = true;
-        }
-      }
-      if (!did) break;
-    }
-    const groups = new Map();
-    for (const cp of comps) {
-      const root = find(cp.id);
-      if (!groups.has(root)) groups.set(root, []);
-      groups.get(root).push(cp);
-    }
-    const merged = [];
-    for (const [root, list] of groups) {
-      if (list.length === 1) { merged.push(list[0]); continue; }
-      const cells = [];
-      let r = 0, g = 0, b = 0, area = 0, sx = 0, sy = 0;
-      for (const cp of list) {
-        for (const j of cp.cells) cells.push(j);
-        r += cp.r; g += cp.g; b += cp.b; area += cp.area;
-        sx += cp.cx * cp.area; sy += cp.cy * cp.area;
-      }
-      merged.push({ id: root, area, cx: sx / area, cy: sy / area, r, g, b, cells });
-    }
-    /* 3) seules les zones assez grandes deviennent des objets (max 8) */
-    const minA = Math.max(30, gw * gh * 0.01);
-    const objs = merged.filter(cp => cp.area >= minA).sort((a, b) => b.area - a.area).slice(0, 8);
-    objs.sort((a, b) => (a.cx - b.cx) || (a.cy - b.cy));
-    const slotOf = new Int16Array(comps.length).fill(-1);
-    objs.forEach((cp, q) => { slotOf[cp.id] = q; });
-    /* 4) mini-palette de 4 tons par objet : median cut sur SES propres pixels
-       (tous les pixels de chaque cellule de la zone), saturation renforcée */
-    const NT = 4;
-    const miniCut = (arr, nT) => {
-      let bx = [arr];
-      while (bx.length < nT) {
-        let bi = -1, best = -1, axis = 0;
-        bx.forEach((b, i) => {
-          if (b.length < 2) return;
-          for (let a = 0; a < 3; a++) {
-            let s = 0, s2 = 0, tw = 0;
-            for (const p of b) { s += p[a] * p[3]; s2 += p[a] * p[a] * p[3]; tw += p[3]; }
-            if (!tw) continue;
-            const va = s2 / tw - (s / tw) * (s / tw);
-            if (va > best) { best = va; bi = i; axis = a; }
-          }
-        });
-        if (bi < 0) break;
-        const b = bx[bi];
-        b.sort((p, q) => p[axis] * p[3] - q[axis] * q[3]);
-        let tw = 0;
-        for (const p of b) tw += p[3];
-        let acc = 0, cut = 1;
-        for (let q = 0; q < b.length - 1; q++) { acc += b[q][3]; if (acc >= tw / 2) { cut = q + 1; break; } }
-        bx.splice(bi, 1, b.slice(0, cut), b.slice(cut));
-      }
-      const tones = bx.filter(b => b.length).map(b => {
-        let r = 0, g = 0, b2 = 0, tw = 0;
-        for (const p of b) { r += p[0] * p[3]; g += p[1] * p[3]; b2 += p[2] * p[3]; tw += p[3]; }
-        const c = [r / tw, g / tw, b2 / tw];
-        const mid = (Math.max(...c) + Math.min(...c)) / 2;
-        return c.map(v => Math.max(0, Math.min(255, Math.round(mid + (v - mid) * gain))));
-      });
-      tones.sort((a, b) => lumOf(a) - lumOf(b));
-      /* léger étirement du contraste aux deux bouts pour que le tramage se voie */
-      if (tones.length >= 2) {
-        tones[0] = tones[0].map(v => Math.round(v * 0.82));
-        const hi = tones[tones.length - 1];
-        tones[tones.length - 1] = hi.map(v => Math.round(v + (255 - v) * 0.22));
-      }
-      return tones;
-    };
-    let ramps = objs.map(cp => {
-      const pix = [];
-      for (const j of cp.cells) {
-        const jx = j % gw, jy = (j / gw) | 0;
-        for (let py = jy * ss; py < Math.min(sh, (jy + 1) * ss); py++)
-          for (let px = jx * ss; px < Math.min(sw, (jx + 1) * ss); px++) {
-            const i0 = (py * sw + px) * 4;
-            const r = d[i0], g = d[i0+1], b = d[i0+2];
-            const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-            const chroma = mx > 0 ? (mx - mn) / mx : 0;
-            pix.push([r, g, b, 1 + 3 * vif * chroma]);
-          }
-      }
-      return miniCut(pix, NT) || [[0, 0, 0], [255, 255, 255]];
-    });
-    if (adSegPrev && adSegPrev.length === ramps.length && adSegPrev[0].length === ramps[0].length)
-      ramps = ramps.map((rp, i) => rp.map((c, k) => c.map((v, t) => Math.round(adSegPrev[i][k][t] * 0.35 + v * 0.65))));
-    adSegPrev = ramps;
-    /* 5) map finale : numéro d'objet ou -1 (reste de l'image = palette globale) */
-    const map = new Int16Array(gw * gh);
-    for (let s = 0; s < lab.length; s++) map[s] = slotOf[find(comp[s])];   /* find : id d'origine → racine de fusion */
-    adSeg = { map, w: gw, ss, ramps };
+    const ramps = cboxes.filter(bx => bx.length).map(bx => mcTones(bx, 4, gain));
+    adFix = { sig, cols, centers, ramps };
+    adCache = null;
+    if (!hudErr) showStatus('✅ Analyse terminée — rendu stable');
+  } catch (e) {
+    showStatus('⚠️ Analyse impossible : ' + e.message, true);
+    console.error(e);
   }
-  return cols;
+  adAnalyzing = false;
+  adAnaBtn.disabled = false;
+  video.currentTime = tBack;
+  if (wasPlaying) video.play();
 }
+adAnaBtn.addEventListener('click', () => { adFix = null; adFixAnalyze(); });
 
 /* ---------- Bayer ---------- */
 const B4 = [[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
@@ -790,10 +859,18 @@ function process() {
 
   let pal = currentPalette();
   if (palSel.value === 'adaptive' && video.readyState >= 2) {
-    adTick++;
-    /* analyse 1 image sur 2 ; adPalette met adCache ET adSeg (segmentation) à jour */
-    if (!adCache || adTick % 2 === 1) adCache = adPalette(d, sw, sh);
-    pal = adCache;
+    const sig = adSig();
+    /* analyse complète pas encore faite (ou réglages changés) → on la lance ;
+       en attendant, rendu direct provisoire pour que l'image reste visible */
+    if ((!adFix || adFix.sig !== sig) && !adAnalyzing) adFixAnalyze();
+    if (adFix && adFix.sig === sig) {
+      pal = adFix.cols;                                   /* palettes fixes calculées une fois */
+      adSeg = adObj.checked ? adSegFixed(d, sw, sh) : null;
+    } else {
+      adTick++;
+      if (!adCache || adTick % 2 === 1) adCache = adPalette(d, sw, sh);
+      pal = adCache;
+    }
   } else {
     adSeg = null;   /* autre palette : pas de segmentation par objet */
   }
@@ -1218,7 +1295,7 @@ function loop(ts) {
     const dt = performance.now() - t0;
     emaDt = emaDt ? emaDt * 0.8 + dt * 0.2 : dt;
     const now = performance.now();
-    if (!hudErr && !loadT0 && now - lastHudUpd > 300) {
+    if (!hudErr && !loadT0 && !adAnalyzing && now - lastHudUpd > 300) {
       lastHudUpd = now;
       if (recorder && recorder.state !== 'inactive') {
         const el = (now - recT0) / 1000;
