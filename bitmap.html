@@ -552,13 +552,14 @@ function adArrondi(map, gw, gh) {
    au noir (fond, étoiles). */
 function adTeinteTons(t, meanC) {
   const mxM = Math.max(...meanC), mnM = Math.min(...meanC);
-  if (mxM <= 45 || (mxM - mnM) / mxM < 0.18) return t;
+  if (mxM <= 40 || (mxM - mnM) / mxM < 0.14) return t;
   const mxHi = Math.max(...t[t.length - 1]);
   const n = t.length;
   for (let k = 0; k < n - 1; k++) {
     const mxT = Math.max(...t[k]);
-    /* plancher progressif : 25 % → 65 % du ton clair — l'ombre garde la couleur */
-    const lvl = Math.max(mxT, mxHi * (0.25 + 0.4 * k / Math.max(1, n - 2)));
+    /* plancher progressif : 28 % → 70 % du ton clair — l'ombre garde la couleur,
+       et le ton le plus sombre reste franchement de la teinte de l'objet */
+    const lvl = Math.max(mxT, mxHi * (0.28 + 0.42 * k / Math.max(1, n - 2)));
     t[k] = meanC.map(v => Math.max(1, Math.round(v / mxM * lvl)));
   }
   return t;
@@ -668,7 +669,7 @@ function adLabelStable(d, sw, sh, gw, gh, ss, centers) {
     const dd = (q) => Math.abs(r - centers[q][0]) + Math.abs(g - centers[q][1]) + Math.abs(b - centers[q][2]);
     if (dd(adLabPrev[s]) <= dd(want) * 1.2 + 10) { adLabPend[s] = -1; continue; }
     if (adLabPend[s] === want) {
-      if (++adLabCnt[s] >= 2) { adLabPrev[s] = want; adLabPend[s] = -1; }
+      if (++adLabCnt[s] >= 3) { adLabPrev[s] = want; adLabPend[s] = -1; }
     } else { adLabPend[s] = want; adLabCnt[s] = 1; }
   }
   return Int16Array.from(adLabPrev);
@@ -847,6 +848,23 @@ function adSegFixed(d, sw, sh) {
     for (const j of cp.cells) cnt[lab[j]]++;
     let bi = 0;
     for (let q = 1; q < cnt.length; q++) if (cnt[q] > cnt[bi]) bi = q;
+    /* FILET DE SÉCURITÉ zéro noir : si la zone est visiblement COLORÉE mais que
+       son centre dominant est un centre « fond » (sombre, sans teinte), on utilise
+       la rampe du centre chromatique le plus proche EN TEINTE — le côté sombre
+       d'une planète reste de la couleur de la planète, jamais noir */
+    const mcp = [cp.r / cp.area, cp.g / cp.area, cp.b / cp.area];
+    const mxZ = Math.max(...mcp), mnZ = Math.min(...mcp);
+    if (mxZ > 40 && (mxZ - mnZ) / mxZ > 0.22 && adFix.fond && adFix.fond[bi]) {
+      const Yz = Math.max(24, lumOf(mcp));
+      let bq = -1, bd = 1e18;
+      for (let q = 0; q < adFix.centers.length; q++) {
+        if (adFix.fond[q]) continue;
+        const c = adFix.centers[q], Yq = Math.max(24, lumOf(c));
+        const hd = Math.abs(mcp[0] / Yz - c[0] / Yq) + Math.abs(mcp[1] / Yz - c[1] / Yq) + Math.abs(mcp[2] / Yz - c[2] / Yq);
+        if (hd < bd) { bd = hd; bq = q; }
+      }
+      if (bq >= 0) bi = bq;
+    }
     zones.push({ cp, dom: bi, trk: null });
   }
   /* suivi des objets : appariement position + taille, rampe verrouillée
@@ -871,7 +889,7 @@ function adSegFixed(d, sw, sh) {
       t.hit = true;
       if (z.dom === t.ramp) { t.pend = -1; t.pendCnt = 0; }
       else if (t.pend === z.dom) {
-        if (++t.pendCnt >= 4) { t.ramp = z.dom; t.pend = -1; t.pendCnt = 0; }
+        if (++t.pendCnt >= 5) { t.ramp = z.dom; t.pend = -1; t.pendCnt = 0; }
       } else { t.pend = z.dom; t.pendCnt = 1; }
       t.x = z.cp.cx; t.y = z.cp.cy; t.area = z.cp.area; t.seen = 0;
       z.trk = t;
@@ -968,10 +986,10 @@ async function adFixAnalyze() {
   const tBack = video.currentTime;
   video.pause();
   try {
-    const anW = 400, anH = Math.max(2, Math.round(anW * video.videoHeight / video.videoWidth));
+    const anW = 480, anH = Math.max(2, Math.round(anW * video.videoHeight / video.videoWidth));
     if (anCv.width !== anW || anCv.height !== anH) { anCv.width = anW; anCv.height = anH; }
     const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-    const N = dur > 0 ? 120 : 36;   /* analyse approfondie : plus longue mais plus fiable */
+    const N = dur > 0 ? 200 : 48;   /* analyse approfondie : plus longue mais plus fiable */
     let cloud = [];
     for (let i = 0; i < N; i++) {
       const t = dur > 0 ? Math.min(dur - 0.05, i * dur / N + dur / N / 2) : video.currentTime + i * 0.25;
@@ -1016,7 +1034,54 @@ async function adFixAnalyze() {
            mixte est partagée par les deux planètes */
         if (centers.every(u => d3c(u, c) >= 40)) centers.push(c);
       }
+      /* garantie par TEINTE : on regroupe les points saturés par direction de
+         couleur (r,g,b normalisés) ; chaque groupe assez nombreux a SON centre —
+         une planète jaune à côté d'une planète rouge a chacune SA palette, et
+         aucune teinte franche ne peut rester orpheline */
+      const groupes = new Map();
+      for (const p of sat) {
+        const s = (p[0] + p[1] + p[2]) || 1;
+        const key = Math.round(p[0] / s * 12) + ',' + Math.round(p[1] / s * 12);
+        const g = groupes.get(key) || [0, 0, 0, 0, []];
+        g[0] += p[0] * p[3]; g[1] += p[1] * p[3]; g[2] += p[2] * p[3]; g[3] += p[3];
+        g[4].push(p);
+        groupes.set(key, g);
+      }
+      const minG = Math.max(30, sat.length / 50);
+      for (const g of groupes.values()) {
+        if (g[3] < minG) continue;
+        const c = [g[0] / g[3], g[1] / g[3], g[2] / g[3]];
+        if (centers.every(u => d3c(u, c) >= 40)) centers.push(c);
+        /* ancre SOMBRE de la même teinte : la moitié sombre du groupe a son propre
+           centre (le « rouge sombre », le « vert sombre »…) — l'ombre d'une planète
+           reste alors dans une rampe COLORÉE au lieu de basculer vers le fond noir */
+        const lMoy = lumOf(c);
+        let dsr = 0, dsg = 0, dsb = 0, dw = 0;
+        for (const p of g[4]) {
+          if (lumOf(p) < lMoy * 0.6) { dsr += p[0] * p[3]; dsg += p[1] * p[3]; dsb += p[2] * p[3]; dw += p[3]; }
+        }
+        if (dw >= minG / 2) {
+          const cf = [dsr / dw, dsg / dw, dsb / dw];
+          if (Math.max(...cf) > 40 && centers.every(u => d3c(u, cf) >= 40)) centers.push(cf);
+        }
+      }
     }
+    /* affinage k-means : 2 passes de réaffectation + recalcul des centres —
+       l'analyse prend plus de temps mais les centres collent aux vraies couleurs */
+    for (let it = 0; it < 2; it++) {
+      const sum = centers.map(() => [0, 0, 0]), tw = centers.map(() => 0);
+      for (const p of cloud) {
+        let bi = 0, bd = 1e18;
+        for (let q = 0; q < centers.length; q++) {
+          const dd = Math.abs(p[0] - centers[q][0]) + Math.abs(p[1] - centers[q][1]) + Math.abs(p[2] - centers[q][2]);
+          if (dd < bd) { bd = dd; bi = q; }
+        }
+        sum[bi][0] += p[0] * p[3]; sum[bi][1] += p[1] * p[3]; sum[bi][2] += p[2] * p[3];
+        tw[bi] += p[3];
+      }
+      centers = centers.map((c, q) => tw[q] > 0 ? [sum[q][0] / tw[q], sum[q][1] / tw[q], sum[q][2] / tw[q]] : c);
+    }
+    centers = centers.filter((c, i) => !centers.some((o, j) => j < i && d3c(o, c) < 40));
     /* rampes figées : chaque centre reçoit les points de la vidéo les plus proches
        de lui (plus fidèle que la boîte median-cut d'origine) */
     const assign = centers.map(() => []);
@@ -1038,7 +1103,13 @@ async function adFixAnalyze() {
       for (const p of assign[q]) { mr += p[0]; mg += p[1]; mb += p[2]; tw++; }
       return adTeinteTons(t, [mr / tw, mg / tw, mb / tw]);
     });
-    adFix = { sig, cols, centers, ramps };
+    /* chaque centre est-il un FOND (sombre et sans teinte : droit au noir) ou un
+       OBJET coloré (jamais de noir dans sa rampe) ? */
+    const fond = centers.map(c => {
+      const mx = Math.max(...c), mn = Math.min(...c);
+      return mx <= 40 || (mx - mn) / mx < 0.14;
+    });
+    adFix = { sig, cols, centers, ramps, fond };
     adLabKey = '';   /* les centres ont changé : on repart d'une segmentation neuve */
     adFilt = null; adTrk = null;   /* lissage et suivi repartent de zéro */
     adCache = null;
