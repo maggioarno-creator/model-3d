@@ -964,6 +964,7 @@ function adPalette(d, sw, sh) {
 
 /* ---------- analyse complète : on parcourt la vidéo UNE FOIS, palettes fixes ---------- */
 let adFix = null, adAnalyzing = false;
+let adRefineFrames = 0;   /* images passées en revue par la phase de réflexion (mesure/debug) */
 const anCv = document.createElement('canvas');
 const anctx = anCv.getContext('2d', { willReadFrequently: true });
 function adSig() {
@@ -1003,11 +1004,16 @@ async function adFixAnalyze() {
       await new Promise(r => setTimeout(r, 0));   /* laisse l'UI respirer */
     }
     while (cloud.length > 100000) cloud = cloud.filter((_, i) => i % 2 === 0);
+    /* construction des centres + rampes + classification fond/objet à partir d'un
+       nuage de points. Fonction locale : elle est rappelée en fin d'analyse sur le
+       nuage ENRICHI par la réflexion image par image (données plus denses → choix
+       optimaux), sans dupliquer le code. */
+    const construire = (nuage) => {
     const gain = 1 + 1.2 * ((parseFloat(adVif.value) || 45) / 100);
-    const cols = paletteFromPts(cloud, true);   /* nuage de toute la vidéo, sans lissage */
+    const cols = paletteFromPts(nuage, true);   /* nuage de toute la vidéo, sans lissage */
     const d3c = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
     const NC = Math.min(10, (parseInt(adTons.value, 10) || 6) + 4);
-    const cboxes = mcBoxes(cloud, NC);
+    const cboxes = mcBoxes(nuage, NC);
     let centers = cboxes.filter(bx => bx.length).map(bx => {
       let r = 0, g = 0, b = 0, tw = 0;
       for (const p of bx) { r += p[0] * p[3]; g += p[1] * p[3]; b += p[2] * p[3]; tw += p[3]; }
@@ -1070,7 +1076,7 @@ async function adFixAnalyze() {
        l'analyse prend plus de temps mais les centres collent aux vraies couleurs */
     for (let it = 0; it < 2; it++) {
       const sum = centers.map(() => [0, 0, 0]), tw = centers.map(() => 0);
-      for (const p of cloud) {
+      for (const p of nuage) {
         let bi = 0, bd = 1e18;
         for (let q = 0; q < centers.length; q++) {
           const dd = Math.abs(p[0] - centers[q][0]) + Math.abs(p[1] - centers[q][1]) + Math.abs(p[2] - centers[q][2]);
@@ -1085,7 +1091,7 @@ async function adFixAnalyze() {
     /* rampes figées : chaque centre reçoit les points de la vidéo les plus proches
        de lui (plus fidèle que la boîte median-cut d'origine) */
     const assign = centers.map(() => []);
-    for (const p of cloud) {
+    for (const p of nuage) {
       let bi = 0, bd = 1e18;
       for (let q = 0; q < centers.length; q++) {
         const dd = Math.abs(p[0] - centers[q][0]) + Math.abs(p[1] - centers[q][1]) + Math.abs(p[2] - centers[q][2]);
@@ -1109,11 +1115,52 @@ async function adFixAnalyze() {
       const mx = Math.max(...c), mn = Math.min(...c);
       return mx <= 40 || (mx - mn) / mx < 0.14;
     });
-    adFix = { sig, cols, centers, ramps, fond };
-    adLabKey = '';   /* les centres ont changé : on repart d'une segmentation neuve */
-    adFilt = null; adTrk = null;   /* lissage et suivi repartent de zéro */
-    adCache = null;
-    if (!hudErr) showStatus('✅ Analyse terminée — rendu stable');
+    return { cols, centers, ramps, fond };
+    };   /* fin construire */
+
+    /* PHASE 1 : résultat PROVISOIRE posé tout de suite — l'image reste visible et
+       déjà stable pendant que la réflexion continue sur la vidéo entière */
+    {
+      const r1 = construire(cloud);
+      adFix = { sig, cols: r1.cols, centers: r1.centers, ramps: r1.ramps, fond: r1.fond };
+      adLabKey = '';   /* les centres ont changé : on repart d'une segmentation neuve */
+      adFilt = null; adTrk = null;   /* lissage et suivi repartent de zéro */
+      adCache = null;
+    }
+
+    /* PHASE 2 — RÉFLEXION IMAGE PAR IMAGE : l'IA reparcourt TOUTE la vidéo, image
+       par image, pour accumuler des statistiques denses sur chaque couleur de la
+       vidéo. Budget : 5 minutes pour la réflexion (la qualité prime sur le temps) ;
+       le résultat provisoire de la phase 1 reste affiché pendant ce temps. */
+    const tDeb = performance.now();
+    const N2 = (typeof AD_REFINE_N === 'number' && AD_REFINE_N > 0) ? AD_REFINE_N : 720;
+    let cloud2 = [];
+    for (let i = 0; i < N2; i++) {
+      if (performance.now() - tDeb > 300000) break;   /* budget réflexion : 5 minutes */
+      const t = dur > 0 ? Math.min(dur - 0.05, i * dur / N2 + dur / N2 / 2) : video.currentTime + i * 0.05;
+      await seekTo(t);
+      anctx.drawImage(video, 0, 0, anW, anH);
+      const vif2 = (parseFloat(adVif.value) || 45) / 100;
+      const pts = adSamplePts(anctx.getImageData(0, 0, anW, anH).data, anW, anH, vif2);
+      const keep = cloud2.length < 120000 ? 2 : 8;
+      for (let q = 0; q < pts.length; q += keep) cloud2.push(pts[q]);
+      adRefineFrames++;
+      if (!hudErr) hudSet('🧠 Réflexion image par image… ' + Math.round((i + 1) / N2 * 100) + ' %', (i + 1) / N2 * 100, 'var(--violet)');
+      await new Promise(r => setTimeout(r, 0));   /* laisse l'UI respirer */
+    }
+    cloud = cloud.concat(cloud2);
+    while (cloud.length > 200000) cloud = cloud.filter((_, i) => i % 2 === 0);
+
+    /* RÉSULTAT FINAL : centres et palettes reconstruits à partir de la vidéo
+       ENTIÈRE parcourue image par image — le meilleur choix possible */
+    {
+      const r2 = construire(cloud);
+      adFix = { sig, cols: r2.cols, centers: r2.centers, ramps: r2.ramps, fond: r2.fond };
+      adLabKey = '';
+      adFilt = null; adTrk = null;
+      adCache = null;
+    }
+    if (!hudErr) showStatus('✅ Analyse terminée — rendu stable (réflexion image par image incluse)');
   } catch (e) {
     showStatus('⚠️ Analyse impossible : ' + e.message, true);
     console.error(e);
