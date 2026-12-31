@@ -1120,6 +1120,9 @@ async function adFixAnalyze() {
       centers = centers.map((c, q) => tw[q] > 0 ? [sum[q][0] / tw[q], sum[q][1] / tw[q], sum[q][2] / tw[q]] : c);
     }
     centers = centers.filter((c, i) => !centers.some((o, j) => j < i && d3c(o, c) < 40));
+    /* garde-fou : si la vidéo n'a fourni AUCUN point analysable (codec, image vide…),
+       on garde au moins une rampe sombre/claune par défaut — jamais de palette vide */
+    if (!centers.length) centers = [[10, 10, 14], [250, 250, 250]];
     /* rampes figées : chaque centre reçoit les points de la vidéo les plus proches
        de lui (plus fidèle que la boîte median-cut d'origine) */
     const assign = centers.map(() => []);
@@ -1225,17 +1228,18 @@ async function adFixAnalyze() {
       adFilt = null; adTrk = null;
       adCache = null;
     }
-    /* GRANDE PRÉPARATION : enchaîne tout de suite le rendu INTÉGRAL de la vidéo,
-       image par image (défini plus bas dans le script ; absent du banc de test).
-       Une seule grosse passe : après, la lecture n'a plus rien à calculer. */
-    const preOk = typeof preCuisson === 'function' ? await preCuisson() : false;
-    if (!hudErr && !preOk) showStatus('✅ Analyse terminée — rendu stable (réflexion image par image incluse)');
   } catch (e) {
     showStatus('⚠️ Analyse impossible : ' + e.message, true);
     console.error(e);
   }
   adAnalyzing = false;
   adAnaBtn.disabled = false;
+  /* GRANDE PRÉPARATION : enchaîne tout de suite le rendu INTÉGRAL de la vidéo,
+     image par image (défini plus bas dans le script ; absent du banc de test).
+     Une seule grosse passe : après, la lecture n'a plus rien à calculer.
+     (appelé APRÈS la levée du drapeau d'analyse, sinon preCuisson se refuse) */
+  const preOk = typeof preCuisson === 'function' ? await preCuisson() : false;
+  if (!hudErr && !preOk) showStatus('✅ Analyse terminée — rendu stable (réflexion image par image incluse)');
   video.currentTime = tBack;
   if (wasPlaying) video.play();
 }
@@ -1355,6 +1359,9 @@ function process() {
     adSeg = null;   /* autre palette : pas de segmentation par objet */
   }
   const ramp = pal.slice().sort((a, b) => lumOf(a) - lumOf(b));
+  /* GARDE-FOU : une palette vide (image illisible, nuage dégénéré…) faisait
+     planter le rendu (« undefined (reading '0') »). Jamais moins de 2 tons. */
+  if (ramp.length < 2) ramp.push([10, 10, 14], [120, 120, 130], [250, 250, 250]);
   const n = Math.min(ramp.length, 8), m = n - 1;
   const gam = parseFloat(gamIn.value);
   const mode = dithSel.value;
@@ -1506,6 +1513,7 @@ async function preCuisson() {
   if (preRunning || !video.videoWidth || !adFix || adAnalyzing) return false;
   if (!isFinite(video.duration) || video.duration <= 0) return false;
   preRunning = true;
+  video.pause();   /* la préparation pilote elle-même les avances image par image */
   adAnaBtn.disabled = true;
   seek.disabled = true;
   const sig = preSig();
