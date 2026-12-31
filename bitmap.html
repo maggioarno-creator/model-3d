@@ -1631,7 +1631,25 @@ function adRampsStables(a, b) {
   return true;
 }
 function lumOf(c) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; }
-function paint(d, j, c) { const i0 = j * 4; d[i0] = c[0]; d[i0+1] = c[1]; d[i0+2] = c[2]; d[i0+3] = 255; }
+/* DERNIER VERROU zéro noir, au niveau du PIXEL (incontournable : quelle que soit
+   la rampe, la zone ou le mode de tramage). Au moment de peindre, la couleur
+   d'ORIGINE du pixel est encore dans d : si elle est colorée (une planète) et
+   qu'on s'apprête à peindre un quasi-noir sans teinte, on peint la teinte du
+   pixel assombrie à la place. Un pixel d'origine gris/noir (ciel, étoiles)
+   garde son droit au noir. */
+function paint(d, j, c) {
+  const i0 = j * 4;
+  let r = c[0], g = c[1], b = c[2];
+  const mxO = Math.max(d[i0], d[i0+1], d[i0+2]), chO = mxO - Math.min(d[i0], d[i0+1], d[i0+2]);
+  const mxC = Math.max(r, g, b), chC = mxC - Math.min(r, g, b);
+  /* quasi-noir = sombre ET chroma absolu faible (le noir bleuté [10,10,14]
+     a un ratio de 0,29 : seul un seuil ABSOLU le capture) */
+  if (mxO > 28 && chO >= 22 && mxC < 45 && chC < 14) {
+    const s = Math.max(mxC, 24) / mxO;   /* même luminosité visée, teinte d'origine */
+    r = d[i0] * s; g = d[i0+1] * s; b = d[i0+2] * s;
+  }
+  d[i0] = r; d[i0+1] = g; d[i0+2] = b; d[i0+3] = 255;
+}
 
 /* ---------- lecture / timeline ---------- */
 function togglePlay(){ if (video.paused) video.play(); else video.pause(); }
