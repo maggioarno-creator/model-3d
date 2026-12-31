@@ -319,6 +319,37 @@ spdSel.addEventListener('change', () => {
   document.getElementById('spdv').textContent = parseFloat(spdSel.value).toFixed(2) + '×';
 });
 
+/* ---------- détection de la CADENCE RÉELLE de la vidéo ----------
+   Une vidéo 60 i/s contient deux fois plus d'images qu'une 30 i/s : l'analyse
+   « image par image » doit connaître cette cadence pour parcourir CHAQUE image
+   (sinon on en saute la moitié). On mesure l'intervalle médian entre images
+   réellement décodées pendant la lecture (requestVideoFrameCallback), puis on
+   mémorise vidFps. Si le navigateur ne sait pas mesurer : hypothèse 30 i/s. */
+let vidFps = 0;                 /* 0 = pas encore mesuré → hypothèse 30 i/s */
+const vidFpsDt = [];
+{
+  let lastMedia = -1;
+  const mesureVidFps = (now, meta) => {
+    if (lastMedia >= 0) {
+      const dt = meta.mediaTime - lastMedia;
+      if (dt > 0.001 && dt < 0.5) {
+        vidFpsDt.push(dt);
+        if (vidFpsDt.length > 48) vidFpsDt.shift();
+        if (vidFpsDt.length >= 12) {
+          const tri = vidFpsDt.slice().sort((a, b) => a - b);
+          const med = tri[tri.length >> 1];
+          if (med > 0) vidFps = Math.round(1 / med);
+        }
+      }
+    }
+    lastMedia = meta.mediaTime;
+    if (typeof video.requestVideoFrameCallback === 'function')
+      video.requestVideoFrameCallback(mesureVidFps);
+  };
+  if (typeof video.requestVideoFrameCallback === 'function')
+    video.requestVideoFrameCallback(mesureVidFps);
+}
+
 /* ---------- repair durée (webm sans metadata) + timeline ---------- */
 function repairDuration(){
   if (!video.src) return;
@@ -1139,7 +1170,7 @@ async function adFixAnalyze() {
        provisoire de la phase 1 reste affiché pendant ce temps. */
     const tDeb = performance.now();
     const N2 = (typeof AD_REFINE_N === 'number' && AD_REFINE_N > 0) ? AD_REFINE_N
-             : (dur > 0 ? Math.min(720, Math.max(48, Math.round(dur * 30))) : 240);
+             : (dur > 0 ? Math.min(720, Math.max(48, Math.round(dur * (vidFps >= 20 ? vidFps : 30)))) : 240);
     let cloud2 = [];
     for (let i = 0; i < N2; i++) {
       if (performance.now() - tDeb > 300000) break;   /* budget réflexion : 5 minutes */
@@ -1151,7 +1182,8 @@ async function adFixAnalyze() {
       const keep = cloud2.length < 120000 ? 2 : 8;
       for (let q = 0; q < pts.length; q += keep) cloud2.push(pts[q]);
       adRefineFrames++;
-      if (!hudErr) hudSet('🧠 Réflexion image par image… ' + Math.round((i + 1) / N2 * 100) + ' %', (i + 1) / N2 * 100, 'var(--violet)');
+      if (!hudErr) hudSet('🧠 Réflexion image par image… ' + Math.round((i + 1) / N2 * 100) + ' %'
+               + (vidFps >= 20 ? ' — ' + vidFps + ' i/s détectées' : ''), (i + 1) / N2 * 100, 'var(--violet)');
       await new Promise(r => setTimeout(r, 0));   /* laisse l'UI respirer */
     }
     cloud = cloud.concat(cloud2);
