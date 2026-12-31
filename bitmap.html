@@ -842,7 +842,8 @@ function adSegLive(d, sw, sh, pts, vif, gain) {
       segmentation ; le rendu, lui, reste calculé sur l'image brute) ;
    2) étiquettes à hystérésis + temporisation (adLabelStable) ;
    3) suivi des objets : une zone suivie CONSERVE sa rampe d'une image à l'autre,
-      un changement de rampe doit se confirmer 4 images de suite. */
+      un changement de rampe doit se confirmer 8 images de suite, puis la nouvelle
+      couleur n'arrive que fondue, lentement (le MOUVEMENT, lui, reste instantané). */
 /* lissage temporel de l'image (segmentation ET tramage) : le bruit vidéo ne
    scintille plus, le rendu est posé. Première image = image elle-même. */
 let adFilt = null;
@@ -900,9 +901,17 @@ function adSegFixed(d, sw, sh) {
     zones.push({ cp, dom: bi, trk: null });
   }
   /* suivi des objets : appariement position + taille, rampe verrouillée
-     (un changement d'étiquette doit se confirmer 4 images de suite) */
+     (un changement d'étiquette doit se confirmer 8 images de suite) */
   const key = gw + 'x' + gh + '/' + adFix.centers.length;
-  if (!adTrk || adTrk.key !== key) adTrk = { key, list: [], nextUid: 1 };
+  if (!adTrk || adTrk.key !== key) adTrk = { key, list: [], nextUid: 1, lastT: -1 };
+  /* VERROU CHROMATIQUE : le fondu de rampe n'avance qu'une fois par VRAIE image
+     vidéo (currentTime change), JAMAIS pendant la cuisson, qui rejoue la MÊME
+     image. Avant ce verrou, la cuisson reconvergeait le fondu en une seule image :
+     les couleurs des planètes sautaient dès que l'étiquette dominante changeait.
+     Priorité demandée : le suivi et le mouvement d'abord, la couleur ensuite. */
+  const tNow = (typeof video !== 'undefined' && video && isFinite(video.currentTime)) ? video.currentTime : 0;
+  const nouvelleImage = tNow !== adTrk.lastT;
+  if (nouvelleImage) adTrk.lastT = tNow;
   for (const t of adTrk.list) t.hit = false;
   const radMax = 0.12 * (gw + gh);
   const taken = new Set();
@@ -919,10 +928,13 @@ function adSegFixed(d, sw, sh) {
       taken.add(best);
       const t = adTrk.list[best];
       t.hit = true;
-      if (z.dom === t.ramp) { t.pend = -1; t.pendCnt = 0; }
+      /* la confirmation d'un changement de couleur n'avance qu'une fois par VRAIE
+         image (jamais pendant la cuisson, qui rejoue la même image) */
+      if (z.dom === t.ramp) { if (nouvelleImage) { t.pend = -1; t.pendCnt = 0; } }
       else if (t.pend === z.dom) {
-        if (++t.pendCnt >= 5) { t.ramp = z.dom; t.pend = -1; t.pendCnt = 0; }
-      } else { t.pend = z.dom; t.pendCnt = 1; }
+        if (nouvelleImage && ++t.pendCnt >= 8) { t.ramp = z.dom; t.pend = -1; t.pendCnt = 0; }
+      }
+      else if (nouvelleImage) { t.pend = z.dom; t.pendCnt = 1; }
       t.x = z.cp.cx; t.y = z.cp.cy; t.area = z.cp.area; t.seen = 0;
       z.trk = t;
     }
@@ -962,12 +974,14 @@ function adSegFixed(d, sw, sh) {
         return o ? c.map((v, q) => Math.round((o[q] + v) / 2)) : c.slice();
       });
     }
-    else for (let k = 0; k < tgt.length; k++)
+    else if (nouvelleImage) for (let k = 0; k < tgt.length; k++)
       for (let c = 0; c < 3; c++) {
-        /* glissement borné : au plus 10 niveaux par canal et par image —
-         aucune couleur ne peut sauter brutalement, même si la cible change */
+        /* glissement borné et LENT : au plus 4 niveaux par canal et par VRAIE
+           image (la cuisson, elle, rejoue la même image sans avancer le fondu).
+           Une couleur évolue désormais en douceur sur ~½ seconde à 60 i/s —
+           la « bougeotte » chromatique disparaît, le suivi reste instantané. */
         const diff = tgt[k][c] - t.cur[k][c];
-        t.cur[k][c] += Math.max(-10, Math.min(10, diff * 0.18));
+        t.cur[k][c] += Math.max(-4, Math.min(4, diff * 0.09));
       }
     slotOf.set(t.uid, sl);
     ramps.push(t.cur.map(c => [Math.round(c[0]), Math.round(c[1]), Math.round(c[2])]));
