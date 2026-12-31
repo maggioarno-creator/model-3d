@@ -441,6 +441,7 @@ function loadVideo(f){
   video.src = video.dataset.url;
   video.loop = looping;
   adCache = null; adPrev = null;
+  preCk = null;   /* nouvelle vidéo : la grande préparation repart de zéro */
   video.play().catch(()=>{});
   playBtn.disabled = false; play2.disabled = false; recBtn.disabled = false; pngBtn.disabled = false;
   holder.style.display = 'none'; out.style.display = 'block';
@@ -1224,7 +1225,11 @@ async function adFixAnalyze() {
       adFilt = null; adTrk = null;
       adCache = null;
     }
-    if (!hudErr) showStatus('✅ Analyse terminée — rendu stable (réflexion image par image incluse)');
+    /* GRANDE PRÉPARATION : enchaîne tout de suite le rendu INTÉGRAL de la vidéo,
+       image par image (défini plus bas dans le script ; absent du banc de test).
+       Une seule grosse passe : après, la lecture n'a plus rien à calculer. */
+    const preOk = typeof preCuisson === 'function' ? await preCuisson() : false;
+    if (!hudErr && !preOk) showStatus('✅ Analyse terminée — rendu stable (réflexion image par image incluse)');
   } catch (e) {
     showStatus('⚠️ Analyse impossible : ' + e.message, true);
     console.error(e);
@@ -1284,6 +1289,22 @@ function buildSpotLUT(){
 
 function process() {
   if (video.readyState < 2) return;
+  /* VIDÉO PRÊTE : après la grande préparation, CHAQUE image de la vidéo est déjà
+     rendue et stockée — la lecture (et le scrub, et l'export) n'a PLUS RIEN à
+     calculer : elle affiche l'image préparée correspond à l'instant courant. */
+  if (preCk && !preRunning) {
+    if (preCk.sig !== preSig()) preCk = null;   /* réglages changés → à refaire */
+    else {
+      const t = video.currentTime || 0;
+      const idx = Math.max(0, Math.min(preCk.n - 1, Math.floor(t / preCk.dur * preCk.n)));
+      if (affichePreFrame(idx)) return;
+    }
+  }
+  /* lancement AUTOMATIQUE de la grande préparation dès que l'analyse est finie
+     (palettes à jour uniquement) */
+  if (!preCk && !preRunning && !adAnalyzing && adFix && adFix.sig === adSig()
+      && palSel.value === 'adaptive'
+      && isFinite(video.duration) && video.duration > 0) preCuisson();
   const sw = parseInt(resSel.value, 10);
   const sh = Math.max(2, Math.round(sw * (video.videoHeight || 9) / (video.videoWidth || 16)));
   if (out.width !== sw) { out.width = sw; out.height = sh; }
@@ -1422,6 +1443,116 @@ function process() {
   ectx.imageSmoothingEnabled = false;
   ectx.imageSmoothingQuality = 'low';
   ectx.drawImage(buf, 0, 0, expCv.width, expCv.height);
+}
+
+/* ══════════ GRANDE PRÉPARATION : TOUTE la vidéo rendue UNE SEULE FOIS ══════════
+   L'utilisateur veut : un gros chargement unique, puis PLUS RIEN à calculer.
+   Cette passe parcourt la vidéo image par image, rend chaque image avec le
+   pipeline complet (lissage + cuisson + tramage) et STOCKE le résultat.
+   Ensuite la lecture, le scrub et l'export se contentent d'afficher les images
+   préparées : zéro calcul en direct.
+   Stockage : ImageData brute si la mémoire le permet (≤ ~500 Mo), sinon JPEG
+   qualité 0,95 décodé à la volée (cache de ~140 images autour de la lecture). */
+let preCk = null, preRunning = false;
+const preDecEnCours = new Set();
+function preSig() {
+  return [adFix ? adFix.sig : '', palSel.value, resSel.value, dithSel.value, gamIn.value,
+          shapeSel.value, lpiIn.value, angIn.value, zos.checked, zSky.value, tolIn.value,
+          zSky1.value, zSky2.value, zSub1.value, zSub2.value, zed.checked, zEdgeCol.value].join('|');
+}
+function assureDecode(idx) {
+  const P = preCk;
+  if (!P || P.mode !== 'jpg' || idx < 0 || idx >= P.n) return;
+  if (P.dec.has(idx) || preDecEnCours.has(idx)) return;
+  preDecEnCours.add(idx);
+  createImageBitmap(P.blobs[idx]).then(bm => {
+    preDecEnCours.delete(idx);
+    if (!preCk || preCk !== P) return;
+    P.dec.set(idx, bm);
+    if (P.dec.size > 140) {                 /* cache glissant : on jette la plus ancienne */
+      const k = P.dec.keys().next().value;
+      if (P.dec.get(k) && P.dec.get(k).close) P.dec.get(k).close();
+      P.dec.delete(k);
+    }
+  }).catch(() => preDecEnCours.delete(idx));
+}
+function affichePreFrame(idx) {
+  const P = preCk;
+  if (P.mode === 'raw') {
+    const f = P.frames[idx];
+    if (!f) return false;
+    bctx.putImageData(f, 0, 0);
+  } else {
+    let bm = P.dec.get(idx);
+    if (!bm) {
+      assureDecode(idx);
+      for (let dd = 1; dd <= 12 && !bm; dd++)   /* la plus proche déjà décodée */
+        bm = P.dec.get(idx - dd) || P.dec.get(idx + dd) || null;
+      if (!bm) return false;                    /* rien de prêt : on garde l'affiché */
+    }
+    bctx.drawImage(bm, 0, 0, P.sw, P.sh);
+  }
+  ctx.drawImage(buf, 0, 0);
+  const esc = parseInt(escSel.value, 10) || 4;
+  if (expCv.width !== P.sw * esc || expCv.height !== P.sh * esc) {
+    expCv.width = P.sw * esc; expCv.height = P.sh * esc;
+  }
+  ectx.imageSmoothingEnabled = false;
+  ectx.imageSmoothingQuality = 'low';
+  ectx.drawImage(buf, 0, 0, expCv.width, expCv.height);
+  return true;
+}
+async function preCuisson() {
+  if (preRunning || !video.videoWidth || !adFix || adAnalyzing) return false;
+  if (!isFinite(video.duration) || video.duration <= 0) return false;
+  preRunning = true;
+  adAnaBtn.disabled = true;
+  seek.disabled = true;
+  const sig = preSig();
+  const wasPlaying = !video.paused && !video.ended;
+  const tBack = video.currentTime;
+  let ok = false;
+  try {
+    const sw = parseInt(resSel.value, 10);
+    const sh = Math.max(2, Math.round(sw * video.videoHeight / video.videoWidth));
+    const dur = video.duration;
+    const fpsVid = vidFps >= 20 ? vidFps : 30;
+    const n = Math.max(1, Math.min(typeof AD_PREP_N === 'number' && AD_PREP_N > 0 ? AD_PREP_N : 3600,
+                                   Math.round(dur * fpsVid)));
+    const CAPRAW = (typeof AD_PREP_RAW_CAP === 'number' && AD_PREP_RAW_CAP > 0 ? AD_PREP_RAW_CAP : 500) * 1024 * 1024;
+    const mode = n * sw * sh * 4 <= CAPRAW ? 'raw' : 'jpg';
+    const P = { sig, n, dur, sw, sh, mode,
+                frames: mode === 'raw' ? new Array(n) : null,
+                blobs: mode === 'jpg' ? new Array(n) : null, dec: new Map() };
+    if (mode === 'jpg' && !hudErr) showStatus('🍽️ Grande préparation — vidéo longue : stockage compressé');
+    for (let i = 0; i < n; i++) {
+      if (preCk) break;                       /* invalidée entre-temps */
+      if (preSig() !== sig) break;            /* réglages changés : on repartira */
+      await seekTo((i + 0.5) * dur / n);
+      process();                              /* rendu COMPLET de cette image (avec cuisson) */
+      if (mode === 'raw') P.frames[i] = bctx.getImageData(0, 0, sw, sh);
+      else P.blobs[i] = await new Promise(res => buf.toBlob(res, 'image/jpeg', 0.95));
+      if (!hudErr) hudSet('🍽️ Grande préparation : rendu de TOUTE la vidéo… '
+               + Math.round((i + 1) / n * 100) + ' % (image ' + (i + 1) + '/' + n + ')',
+               (i + 1) / n * 100, 'var(--violet)');
+      await new Promise(r => setTimeout(r, 0));
+    }
+    if (!preCk && preSig() === sig) {
+      preCk = P;
+      assureDecode(0);
+      ok = true;
+      if (!hudErr) showStatus('✅ Vidéo prête — plus rien à calculer : lecture, scrub et export affichent les images préparées');
+    }
+  } catch (e) {
+    showStatus('⚠️ Préparation interrompue : ' + e.message, true);
+    console.error(e);
+  }
+  preRunning = false;
+  adAnaBtn.disabled = false;
+  seek.disabled = false;
+  video.currentTime = tBack;
+  if (wasPlaying) video.play();
+  return ok;
 }
 /* les rampes de deux segmentations successives sont-elles stabilisées ?
    (utilisé par la « cuisson » : on itère sur la même image jusqu'à convergence) */
@@ -1758,7 +1889,7 @@ function loop(ts) {
   if (!lastFrame || ts - lastFrame >= target - 2) {
     lastFrame = ts;
     const t0 = performance.now();
-    try { process(); } catch (err) {
+    try { if (!preRunning) process(); } catch (err) {
       hudErr = true;
       showStatus('⚠️ Erreur de traitement : ' + err.message, true);
       console.error(err);
@@ -1767,7 +1898,7 @@ function loop(ts) {
     const dt = performance.now() - t0;
     emaDt = emaDt ? emaDt * 0.8 + dt * 0.2 : dt;
     const now = performance.now();
-    if (!hudErr && !loadT0 && !adAnalyzing && now - lastHudUpd > 300) {
+    if (!hudErr && !loadT0 && !adAnalyzing && !preRunning && now - lastHudUpd > 300) {
       lastHudUpd = now;
       if (recorder && recorder.state !== 'inactive') {
         const el = (now - recT0) / 1000;
