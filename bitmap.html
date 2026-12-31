@@ -596,6 +596,25 @@ function adTeinteTons(t, meanC) {
   }
   return t;
 }
+/* COLORATION d'un objet suivi (étape 3) : même garantie que adTeinteTons, mais
+   appliquée AU RENDU avec la teinte RÉELLE de l'objet mesurée image par image
+   (seuils élargis : un objet sombre mais teinté ne doit jamais rendu noir).
+   Ne touche pas au fond étoilé : un objet gris/blanc garde son droit au noir. */
+function leveNoir(t, moy) {
+  if (!moy) return t;
+  const mxM = Math.max(...moy), mnM = Math.min(...moy), chM = mxM - mnM;
+  /* chroma absolu, même règle que les zones : le fond étoilé (chroma faible)
+     garde son droit au noir, une planète sombre mais teintée est relevée */
+  if (mxM <= 28 || chM < 22) return t;
+  const mxHi = Math.max(...t[t.length - 1]);
+  const n = t.length;
+  for (let k = 0; k < n - 1; k++) {
+    const mxT = Math.max(...t[k]);
+    const lvl = Math.max(mxT, mxHi * (0.28 + 0.42 * k / Math.max(1, n - 2)));
+    t[k] = moy.map(v => Math.max(1, Math.round(v / mxM * lvl)));
+  }
+  return t;
+}
 /* palette globale depuis un nuage de points (avec extrêmes garantis + espacement) */
 function paletteFromPts(pts, noSmooth) {
   const K = parseInt(adTons.value, 10) || 6;
@@ -881,13 +900,26 @@ function adSegFixed(d, sw, sh) {
     for (const j of cp.cells) cnt[lab[j]]++;
     let bi = 0;
     for (let q = 1; q < cnt.length; q++) if (cnt[q] > cnt[bi]) bi = q;
-    /* FILET DE SÉCURITÉ zéro noir : si la zone est visiblement COLORÉE mais que
-       son centre dominant est un centre « fond » (sombre, sans teinte), on utilise
-       la rampe du centre chromatique le plus proche EN TEINTE — le côté sombre
-       d'une planète reste de la couleur de la planète, jamais noir */
+    /* ÉTAPE 2 — COMPRENDRE l'objet : la zone est-elle un objet COLORÉ ?
+       Seuils élargis : une planète SOMBRE mais teintée (côté nuit) doit être
+       reconnue comme objet coloré, pas confondue avec le ciel étoilé. */
     const mcp = [cp.r / cp.area, cp.g / cp.area, cp.b / cp.area];
-    const mxZ = Math.max(...mcp), mnZ = Math.min(...mcp);
-    if (mxZ > 40 && (mxZ - mnZ) / mxZ > 0.22 && adFix.fond && adFix.fond[bi]) {
+    const mxZ = Math.max(...mcp), mnZ = Math.min(...mcp), chZ = mxZ - mnZ;
+    /* chroma ABSOLU (pas relatif !) : sur une zone sombre, un petit reflet
+       (ciel étoilé légèrement bleuté, chroma ~20/255) donne un ratio énorme et
+       faisait passer le FOND pour un objet coloré — d'où étoiles et franges
+       colorées. Une vraie planète, même sombre, a un chroma franc (≥ 22). */
+    const colorée = mxZ > 28 && chZ >= 22;
+    /* la rampe du centre dominant est-elle quasi NOIRE (ton le plus sombre sans
+       teinte) ? Dans ce cas une zone colorée ne doit pas la garder */
+    const r0 = adFix.ramps[bi] && adFix.ramps[bi][0];
+    const rampeNoire = !!r0 && Math.max(...r0) < 30 &&
+      (Math.max(...r0) - Math.min(...r0)) / Math.max(1, Math.max(...r0)) < 0.3;
+    /* FILET DE SÉCURITÉ zéro noir : si la zone est colorée mais que son centre
+       dominant est un centre « fond » OU une rampe quasi noire, on utilise la
+       rampe du centre chromatique le plus proche EN TEINTE — le côté sombre
+       d'une planète reste de la couleur de la planète, jamais noir */
+    if (colorée && adFix.fond && (adFix.fond[bi] || rampeNoire)) {
       const Yz = Math.max(24, lumOf(mcp));
       let bq = -1, bd = 1e18;
       for (let q = 0; q < adFix.centers.length; q++) {
@@ -898,7 +930,9 @@ function adSegFixed(d, sw, sh) {
       }
       if (bq >= 0) bi = bq;
     }
-    zones.push({ cp, dom: bi, trk: null });
+    /* la TEINTE réelle de l'objet (moyenne de la zone) accompagne la zone —
+       c'est elle qui servira à colorier sans noir à l'étape 3 */
+    zones.push({ cp, dom: bi, trk: null, teinte: mcp.slice() });
   }
   /* suivi des objets : appariement position + taille, rampe verrouillée
      (un changement d'étiquette doit se confirmer 8 images de suite) */
@@ -936,6 +970,12 @@ function adSegFixed(d, sw, sh) {
       }
       else if (nouvelleImage) { t.pend = z.dom; t.pendCnt = 1; }
       t.x = z.cp.cx; t.y = z.cp.cy; t.area = z.cp.area; t.seen = 0;
+      /* la teinte de l'objet suit lentement la couleur réellement mesurée
+         (une fois par VRAIE image — la cuisson ne doit rien faire bouger) */
+      if (nouvelleImage) {
+        if (t.moy) { for (let q = 0; q < 3; q++) t.moy[q] = t.moy[q] * 0.8 + z.teinte[q] * 0.2; }
+        else t.moy = z.teinte.slice();
+      }
       z.trk = t;
     }
   }
@@ -944,6 +984,7 @@ function adSegFixed(d, sw, sh) {
     if (z.trk) continue;
     const t = { x: z.cp.cx, y: z.cp.cy, area: z.cp.area, ramp: z.dom, pend: -1, pendCnt: 0,
                 seen: 0, hit: true, uid: adTrk.nextUid++,
+                moy: z.teinte ? z.teinte.slice() : null,
                 cur: adFix.ramps[z.dom].map(c => c.slice()) };
     adTrk.list.push(t);
     z.trk = t;
@@ -984,7 +1025,9 @@ function adSegFixed(d, sw, sh) {
         t.cur[k][c] += Math.max(-4, Math.min(4, diff * 0.09));
       }
     slotOf.set(t.uid, sl);
-    ramps.push(t.cur.map(c => [Math.round(c[0]), Math.round(c[1]), Math.round(c[2])]));
+    /* ÉTAPE 3 — COLORER : la rampe affichée de l'objet est garantie sans noir
+       (tons sombres reconstruits dans la teinte mesurée de l'objet) */
+    ramps.push(leveNoir(t.cur.map(c => [Math.round(c[0]), Math.round(c[1]), Math.round(c[2])]), t.moy));
     sl++;
   }
   const map = new Int16Array(gw * gh).fill(-1);
