@@ -118,6 +118,8 @@
       <option value="896">896 px</option>
       <option value="1024">1024 px</option>
       <option value="1280">1280 px</option>
+      <option value="1536">1536 px</option>
+      <option value="1920">1920 px (1080p)</option>
     </select>
 
     <label for="dither">Tramage</label>
@@ -1093,7 +1095,9 @@ async function adFixAnalyze() {
   const tBack = video.currentTime;
   video.pause();
   try {
-    const anW = 480, anH = Math.max(2, Math.round(anW * video.videoHeight / video.videoWidth));
+    /* analyse en 640 px de large : les vidéos 1920×1080 sont comprises avec
+       beaucoup plus de fidélité (statistiques de couleur 1,8× plus fines) */
+    const anW = 640, anH = Math.max(2, Math.round(anW * video.videoHeight / video.videoWidth));
     if (anCv.width !== anW || anCv.height !== anH) { anCv.width = anW; anCv.height = anH; }
     const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
     const N = dur > 0 ? 200 : 48;   /* analyse approfondie : plus longue mais plus fiable */
@@ -1517,7 +1521,8 @@ function process() {
   bctx.putImageData(img, 0, 0);
   ctx.drawImage(buf, 0, 0);
 
-  const esc = parseInt(escSel.value, 10) || 4;
+  let esc = parseInt(escSel.value, 10) || 4;
+  if (sw * esc > 3840) esc = Math.max(1, Math.floor(3840 / sw));   /* garde-fou 4K */
   if (expCv.width !== sw * esc || expCv.height !== sh * esc) {
     expCv.width = sw * esc; expCv.height = sh * esc;
   }
@@ -1550,7 +1555,7 @@ function assureDecode(idx) {
     preDecEnCours.delete(idx);
     if (!preCk || preCk !== P) return;
     P.dec.set(idx, bm);
-    if (P.dec.size > 140) {                 /* cache glissant : on jette la plus ancienne */
+    if (P.dec.size > (P.maxDec || 140)) {   /* cache glissant : on jette la plus ancienne */
       const k = P.dec.keys().next().value;
       if (P.dec.get(k) && P.dec.get(k).close) P.dec.get(k).close();
       P.dec.delete(k);
@@ -1574,7 +1579,8 @@ function affichePreFrame(idx) {
     bctx.drawImage(bm, 0, 0, P.sw, P.sh);
   }
   ctx.drawImage(buf, 0, 0);
-  const esc = parseInt(escSel.value, 10) || 4;
+  let esc = parseInt(escSel.value, 10) || 4;
+  if (P.sw * esc > 3840) esc = Math.max(1, Math.floor(3840 / P.sw));   /* garde-fou 4K */
   if (expCv.width !== P.sw * esc || expCv.height !== P.sh * esc) {
     expCv.width = P.sw * esc; expCv.height = P.sh * esc;
   }
@@ -1599,13 +1605,18 @@ async function preCuisson() {
     const sh = Math.max(2, Math.round(sw * video.videoHeight / video.videoWidth));
     const dur = video.duration;
     const fpsVid = vidFps >= 20 ? vidFps : 30;
-    const n = Math.max(1, Math.min(typeof AD_PREP_N === 'number' && AD_PREP_N > 0 ? AD_PREP_N : 3600,
+    /* jusqu'à 7200 images préparées : 2 minutes à 60 i/s traitées VRAIMENT
+       image par image (au-delà, échantillonnage régulier) */
+    const n = Math.max(1, Math.min(typeof AD_PREP_N === 'number' && AD_PREP_N > 0 ? AD_PREP_N : 7200,
                                    Math.round(dur * fpsVid)));
     const CAPRAW = (typeof AD_PREP_RAW_CAP === 'number' && AD_PREP_RAW_CAP > 0 ? AD_PREP_RAW_CAP : 500) * 1024 * 1024;
     const mode = n * sw * sh * 4 <= CAPRAW ? 'raw' : 'jpg';
     const P = { sig, n, dur, sw, sh, mode,
                 frames: mode === 'raw' ? new Array(n) : null,
                 blobs: mode === 'jpg' ? new Array(n) : null, dec: new Map() };
+    /* cache de décodage borné en MÉMOIRE (~700 Mo) : à 1920 px une image décodée
+       pèse 8,3 Mo → ~80 images au lieu de 140 ; à 256 px on garde 140 */
+    P.maxDec = Math.max(24, Math.min(140, Math.floor(700 * 1024 * 1024 / Math.max(1, sw * sh * 4))));
     if (mode === 'jpg' && !hudErr) showStatus('🍽️ Grande préparation — vidéo longue : stockage compressé');
     for (let i = 0; i < n; i++) {
       if (preCk) break;                       /* invalidée entre-temps */
