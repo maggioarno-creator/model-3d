@@ -161,7 +161,7 @@
       <input type="range" id="adTons" min="2" max="8" step="1" value="6" />
       <label for="adVif">Force des couleurs <span class="val" id="adVifv">45 %</span></label>
       <input type="range" id="adVif" min="0" max="100" step="5" value="45" />
-      <label for="adEsp">Espacement des tons (contraste) <span class="val" id="adEspv">30 %</span></label>
+      <label for="adEsp">Espacement souhaité des tons (le NOMBRE de tons est toujours respecté) <span class="val" id="adEspv">30 %</span></label>
       <input type="range" id="adEsp" min="0" max="100" step="5" value="30" />
       <label class="chk" for="adObj"><input type="checkbox" id="adObj" checked /> Une palette par objet (chaque planète garde sa couleur)</label>
       <button id="adAna" class="ghost" style="margin-top:8px">🔍 Analyser la vidéo (rendu stable)</button>
@@ -651,6 +651,23 @@ function paletteFromPts(pts, noSmooth) {
     for (const cd of uniq0.slice(1, -1).sort((a, b) => b.w - a.w)) {
       if (picked.length >= K) break;
       if (picked.every(p => d3(p.c, cd.c) >= minD)) picked.push(cd);
+    }
+  }
+  /* Le NOMBRE de tons demandé est un CONTRAT : le filtre d'espacement ne doit
+     jamais le réduire (avant : espacement 30 % = distance 156 → 2-3 tons
+     survivants alors que 6 étaient demandés, sans mode objets). On complète
+     avec les meilleurs candidats restants, espacement progressivement relaxé. */
+  if (picked.length < K) {
+    const pris = picked.map(p => p.c);
+    for (const cd of uniq0.filter(u => !pris.some(p => d3(p, u.c) < 1)).sort((a, b) => b.w - a.w)) {
+      if (picked.length >= K) break;
+      picked.push(cd); pris.push(cd.c);
+    }
+    for (let mD = Math.min(minD, 96); picked.length < K && mD >= 16; mD = Math.round(mD / 2)) {
+      for (const cd of cands.slice().sort((a, b) => b.w - a.w)) {
+        if (picked.length >= K) break;
+        if (pris.every(p => d3(p, cd.c) >= mD)) { picked.push(cd); pris.push(cd.c); }
+      }
     }
   }
   let cols = picked.map(p => p.c);
